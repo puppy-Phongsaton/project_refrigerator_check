@@ -3,113 +3,855 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ESP32-CAM Detection</title>
-<style>
-:root{--bg:#0b0f19;--card:#141a2a;--line:#232c44;--txt:#e8ecf6;--mute:#8b96b3;--acc:#5b8cff;--ok:#2ecc71;--err:#ff5b6e;--warn:#f5a623}
-*{box-sizing:border-box}
-body{margin:0;font-family:'Segoe UI',Tahoma,sans-serif;background:radial-gradient(1200px 600px at 10% -10%,#1a2550 0,transparent 60%),var(--bg);color:var(--txt);min-height:100vh}
-header{display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between;padding:20px 28px;border-bottom:1px solid var(--line)}
-h1{margin:0;font-size:22px}h1 small{color:var(--mute);font-weight:400;font-size:13px;margin-left:8px}
-form{display:flex;gap:8px}
-input[type=text]{width:230px;padding:11px 14px;border-radius:10px;border:1px solid var(--line);background:#0e1424;color:var(--txt);font-size:15px;outline:none}
-select{padding:7px;border-radius:8px;border:1px solid var(--line);background:#0e1424;color:var(--txt)}
-button{border:0;border-radius:10px;padding:10px 16px;font-size:14px;cursor:pointer;color:#fff;background:var(--acc)}
-button:hover{filter:brightness(1.15)}
-button.ghost{background:#222c47}button.del{background:#3a1f2a;color:#ff8a98}
-main{padding:24px 28px}
-#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(480px,1fr));gap:20px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 8px 30px #0006}
-.view{position:relative;background:#000;aspect-ratio:4/3}
-.view img{width:100%;height:100%;object-fit:contain;display:block}
-.overlay{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--mute);font-size:14px;text-align:center;padding:16px;pointer-events:none}
-.spin{width:28px;height:28px;border:3px solid #2b3556;border-top-color:var(--acc);border-radius:50%;animation:s 1s linear infinite}
-@keyframes s{to{transform:rotate(360deg)}}
-.badge{position:absolute;top:10px;left:10px;font-size:12px;padding:4px 10px;border-radius:99px;background:#000a;display:flex;gap:6px;align-items:center}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--warn)}
-.live .dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}.off .dot{background:var(--err)}
-.alert{position:absolute;top:10px;right:10px;font-size:13px;font-weight:600;padding:4px 12px;border-radius:99px;background:#000a}
-.alert.bad{background:var(--err)}.alert.good{background:#1d6b3f}
-.info{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;gap:8px}
-.ip{font-weight:600}.ip small{display:block;color:var(--mute);font-weight:400;font-size:12px}
-.btns{display:flex;gap:6px;align-items:center}.btns button{padding:8px 11px}
-.panel{display:none;padding:4px 14px 14px;border-top:1px solid var(--line)}
-.panel.show{display:block}
-.row{display:grid;grid-template-columns:150px 1fr 44px;gap:8px;align-items:center;margin-top:8px;font-size:13px;color:var(--mute)}
-.row input{width:100%}.row b{color:var(--txt);text-align:right}
-.empty{text-align:center;color:var(--mute);margin-top:12vh}.empty .big{font-size:56px}
-</style>
+<title>ESP32-CAM Detection & History</title>
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>🔍 ESP32-CAM Detection<small>ประมวลผลที่เซิร์ฟเวอร์</small></h1>
-  <form id="f">
-    <input type="text" id="ip" placeholder="IP กล้อง เช่น 10.247.142.182" required>
-    <button>＋ เพิ่มอุปกรณ์</button>
-  </form>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">🔍</div>
+    <div>
+      <h1>ESP32-CAM Inspector</h1>
+      <p>ตรวจจับสิ่งแปลกปลอมแบบเรียลไทม์ &amp; บันทึกภาพแยกตามเครื่อง</p>
+    </div>
+  </div>
+
+  <nav class="tabs" aria-label="มุมมองหลัก">
+    <button class="tab active" data-tab="live">
+      📡 จอมอนิเตอร์สด <span class="cnt" id="tab-live-cnt">0</span>
+    </button>
+    <button class="tab" data-tab="history">
+      🗂️ ประวัติภาพที่ตรวจพบ <span class="cnt" id="tab-hist-cnt">0</span><span class="new-dot" id="hist-new-dot"></span>
+    </button>
+  </nav>
+
+  <div class="header-stats">
+    <span class="pill">ออนไลน์ <b id="hdr-online">0/0</b></span>
+    <span class="pill alert-pill" id="hdr-alert">⚠ พบวัตถุ <b id="hdr-obj">0</b> จุด</span>
+  </div>
 </header>
-<main>
-  <div id="grid"></div>
-  <div id="empty" class="empty"><div class="big">📡</div><p>ยังไม่มีอุปกรณ์ — กรอก IP กล้องแล้วกดเพิ่ม</p></div>
+
+<main class="container">
+  <!-- VIEW: LIVE MONITOR -->
+  <section id="view-live">
+    <div class="toolbar">
+      <form class="add-form" id="add-form">
+        <input type="text" class="inp name-inp" id="dev-name" placeholder="ชื่อเครื่อง เช่น ตู้เย็นไลน์ A (ไม่บังคับ)">
+        <input type="text" class="inp ip-inp" id="dev-ip" placeholder="IP กล้อง เช่น 10.247.142.182" required>
+        <button type="submit" class="btn-primary">＋ เพิ่มกล้อง</button>
+      </form>
+    </div>
+
+    <div class="recent-box" id="recent-box">
+      <div class="recent-head">
+        <h3>🕒 ภาพที่บันทึกล่าสุด</h3>
+        <button class="btn-ghost" id="btn-see-all-hist" style="padding:6px 11px;font-size:12px">ดูประวัติทั้งหมด →</button>
+      </div>
+      <div class="recent-list" id="recent-list"></div>
+    </div>
+
+    <div class="live-layout">
+      <div id="stage">
+        <div id="live-empty" class="empty">
+          <div class="big">📡</div>
+          <h3>ยังไม่มีกล้องที่เชื่อมต่อ</h3>
+          <p>กรอกชื่อเครื่อง (ถ้าต้องการ) และ IP ของ ESP32-CAM ด้านบน แล้วกดเพิ่มกล้อง</p>
+        </div>
+      </div>
+      <aside class="dev-side">
+        <div class="side-head"><h3>📷 รายชื่ออุปกรณ์</h3><span class="cnt" id="side-cnt">0</span></div>
+        <div class="dev-list" id="dev-list"></div>
+        <div class="side-empty" id="side-empty">ยังไม่มีอุปกรณ์</div>
+        <div class="legend">
+          <span><i style="background:#111827"></i>ไม่ส่งภาพ</span>
+          <span><i style="background:#16a34a"></i>ส่งภาพปกติ</span>
+          <span><i style="background:#dc2626"></i>พบสิ่งแปลกปลอม</span>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- VIEW: HISTORY -->
+  <section id="view-history" style="display:none">
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="k-lbl">ภาพที่บันทึกทั้งหมด</div>
+        <div class="k-val" id="kpi-total">0</div>
+        <div class="k-sub" id="kpi-auto-man">อัตโนมัติ 0 · บันทึกเอง 0</div>
+      </div>
+      <div class="kpi">
+        <div class="k-lbl">จำนวนเครื่องที่มีประวัติ</div>
+        <div class="k-val" id="kpi-devs">0</div>
+        <div class="k-sub">คลิกเลือกเครื่องด้านล่างเพื่อกรอง</div>
+      </div>
+      <div class="kpi">
+        <div class="k-lbl">เครื่องที่พบรายการมากสุด</div>
+        <div class="k-val" id="kpi-top-cnt">-</div>
+        <div class="k-sub" id="kpi-top-name">ยังไม่มีข้อมูล</div>
+      </div>
+      <div class="kpi">
+        <div class="k-lbl">กำลังแสดงตามตัวกรอง</div>
+        <div class="k-val" id="kpi-shown">0</div>
+        <div class="k-sub" id="kpi-filter-desc">ทุกเครื่อง</div>
+      </div>
+    </div>
+
+    <div class="dev-pills" id="dev-pills"></div>
+
+    <div class="hist-bar">
+      <div class="hist-filters">
+        <input type="date" class="inp" id="f-date" title="กรองตามวันที่">
+        <button class="btn-ghost" id="btn-today" style="padding:8px 11px;font-size:12px">วันนี้</button>
+        <button class="btn-ghost" id="btn-all-date" style="padding:8px 11px;font-size:12px">ทุกวัน</button>
+        <select class="sel" id="f-type">
+          <option value="all">ทุกประเภท</option>
+          <option value="auto">⚠ ตรวจพบอัตโนมัติ</option>
+          <option value="manual">📸 บันทึกด้วยตนเอง</option>
+        </select>
+        <select class="sel" id="f-sort">
+          <option value="newest">ใหม่สุด → เก่าสุด</option>
+          <option value="oldest">เก่าสุด → ใหม่สุด</option>
+          <option value="most">พบจุดมากสุดก่อน</option>
+        </select>
+        <input type="text" class="inp" id="f-search" placeholder="ค้นหาชื่อเครื่อง / IP / เวลา..." style="width:210px">
+      </div>
+      <div class="hist-actions">
+        <button class="btn-ghost" id="btn-hist-refresh">🔄 รีเฟรช</button>
+        <button class="btn-danger" id="btn-hist-clear">🗑 ล้างประวัติ</button>
+      </div>
+    </div>
+
+    <div class="hist-grid" id="hist-grid"></div>
+    <div id="hist-empty" class="empty" style="display:none">
+      <div class="big">🗂️</div>
+      <h3>ไม่พบภาพบันทึกที่ตรงเงื่อนไข</h3>
+      <p>เมื่อกล้องตรวจพบสิ่งแปลกปลอม ระบบจะบันทึกภาพพร้อมระบุเครื่องที่มาไว้ที่นี่โดยอัตโนมัติ</p>
+    </div>
+  </section>
 </main>
+
+<!-- Lightbox Modal -->
+<div class="modal" id="modal">
+  <div class="modal-box">
+    <div class="modal-img-wrap">
+      <button class="nav-arrow prev" id="m-prev" title="ภาพก่อนหน้า (←)">‹</button>
+      <img id="m-img" alt="">
+      <button class="nav-arrow next" id="m-next" title="ภาพถัดไป (→)">›</button>
+    </div>
+    <div class="modal-side">
+      <div class="modal-side-head">
+        <div>
+          <h3 id="m-title">รายละเอียดภาพ</h3>
+          <div style="font-size:12px;color:var(--mute);margin-top:2px" id="m-sub">-</div>
+        </div>
+        <button class="btn-ghost" id="m-close" style="padding:6px 10px">✕</button>
+      </div>
+      <div class="kv-list" id="m-kv"></div>
+      <div>
+        <div style="font-size:12px;color:var(--mute);margin-bottom:6px">ตำแหน่งวัตถุที่ตรวจพบ (x, y, กว้าง×สูง):</div>
+        <div class="boxes-list" id="m-boxes"></div>
+      </div>
+      <div class="modal-acts">
+        <a id="m-dl" class="btn-primary" download>⬇ ดาวน์โหลดภาพ (.jpg)</a>
+        <button id="m-filter-dev" class="btn-ghost">🔍 ดูเฉพาะเครื่องนี้</button>
+        <button id="m-del" class="btn-danger">🗑 ลบภาพนี้</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm Modal -->
+<div class="cmodal" id="cmodal">
+  <div class="cbox">
+    <h3 id="c-title">ยืนยัน</h3>
+    <p id="c-msg"></p>
+    <div class="cacts">
+      <button class="btn-ghost" id="c-cancel">ยกเลิก</button>
+      <button class="btn-danger" id="c-ok">ยืนยัน</button>
+    </div>
+  </div>
+</div>
+
+<div class="toasts" id="toasts"></div>
+
 <script>
-const grid=document.getElementById('grid'),empty=document.getElementById('empty');
-const KEY='esp32cam_devices',devices=new Map();
-const persist=()=>localStorage.setItem(KEY,JSON.stringify([...devices.keys()]));
-const refresh=()=>empty.style.display=devices.size?'none':'block';
-const clean=v=>v.trim().replace(/^(https?|wss?):\/\//,'').replace(/\/.*$/,'');
-const SL=[['flat','ความเรียบของพื้น',1,40],['tol','ช่วงสีพื้นเดียวกัน ±',2,100],['margin','ตัดขอบ ROI (px)',0,80],['thr','Threshold (0=Auto)',0,255],['area','พื้นที่ขั้นต่ำ (px)',0,5000]];
+const KEY = 'esp32cam_devices';
+const GRID_KEY = 'esp32cam_grid_cols';
+const SL = [
+  ['flat', 'ความเรียบของพื้น', 1, 40],
+  ['tol', 'ช่วงสีพื้นเดียวกัน ±', 2, 100],
+  ['margin', 'ตัดขอบ ROI (px)', 0, 80],
+  ['thr', 'Threshold (0=Auto)', 0, 255],
+  ['area', 'พื้นที่ขั้นต่ำ (px)', 0, 5000]
+];
+const VIEW_LABEL = { result: 'ผลลัพธ์', overlay: 'พื้นที่ตรวจ (ROI)', mask: 'ส่วนที่ต่าง (Mask)', gray: 'Gray' };
 
-function addDevice(raw){
-  const ip=clean(raw); if(!ip||devices.has(ip))return;
-  const card=document.createElement('div'); card.className='card';
-  card.innerHTML=`
-   <div class="view"><img alt="">
-     <div class="badge"><span class="dot"></span><span class="st">กำลังเชื่อมต่อ</span></div>
-     <div class="alert good">—</div>
-     <div class="overlay"><div class="spin"></div><span class="msg">กำลังเชื่อมต่อกล้อง ${ip}</span></div>
-   </div>
-   <div class="info"><div class="ip">${ip}<small class="sub">—</small></div>
-     <div class="btns"><select class="vw"><option value="result">ผลลัพธ์</option><option value="overlay">พื้นที่ตรวจ</option><option value="mask">ส่วนที่ต่าง</option><option value="gray">Gray</option></select>
-     <button class="ghost cfg" title="ตั้งค่า">⚙</button><button class="ghost full">⛶</button><button class="del">ลบ</button></div></div>
-   <div class="panel">${SL.map(s=>`<div class="row"><span>${s[1]}</span><input type="range" data-k="${s[0]}" min="${s[2]}" max="${s[3]}"><b></b></div>`).join('')}
-     <div class="row"><span>convex hull</span><input type="checkbox" data-k="hull" style="width:auto"><b></b></div></div>`;
-  grid.appendChild(card);
-  const q=s=>card.querySelector(s),img=q('img'),st=q('.st'),ov=q('.overlay'),msg=q('.msg'),view=q('.view'),alertEl=q('.alert'),sub=q('.sub'),vw=q('.vw');
-  const d={closed:false,timers:[]};
-  devices.set(ip,d); persist(); refresh();
+const devices = new Map();
+let activeTab = 'live';
+let historyData = { items: [], devices: [], total_all: 0 };
+let filteredItems = [];
+let selectedIp = '';
+let modalIndex = -1;
+let knownTotalAll = null;
 
-  const status=(c,t)=>{view.className='view '+c;st.textContent=t;};
-  const src=()=>`/stream?ip=${encodeURIComponent(ip)}&view=${vw.value}&t=${Date.now()}`;
-  img.onload=()=>{status('live','LIVE');ov.style.display='none';};
-  img.onerror=()=>{if(d.closed)return;status('off','OFFLINE');ov.style.display='flex';setTimeout(()=>{if(!d.closed)img.src=src()},2000);};
-  img.src=src();
-  vw.onchange=()=>img.src=src();
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const cleanIp = v => v.trim().replace(/^(https?|wss?):\/\//i, '').replace(/\/.*$/, '');
 
-  // โหลดค่าปัจจุบันของ slider
-  const inputs=[...card.querySelectorAll('[data-k]')];
-  fetch(`/api/set?ip=${ip}`).then(r=>r.json()).then(p=>inputs.forEach(i=>{
-    i.type==='checkbox'?i.checked=!!p[i.dataset.k]:i.value=p[i.dataset.k];
-    if(i.nextElementSibling)i.nextElementSibling.textContent=i.type==='checkbox'?'':p[i.dataset.k];}));
-  let to;
-  inputs.forEach(i=>i.oninput=()=>{
-    const v=i.type==='checkbox'?(i.checked?1:0):i.value;
-    if(i.type!=='checkbox')i.nextElementSibling.textContent=v;
-    clearTimeout(to);to=setTimeout(()=>fetch(`/api/set?ip=${ip}&${i.dataset.k}=${v}`),120);});
-
-  // สถานะ
-  d.timers.push(setInterval(async()=>{
-    try{const s=await (await fetch(`/api/status?ip=${ip}`)).json();
-      if(s.objects>0){alertEl.textContent=`⚠ พบ ${s.objects} จุด`;alertEl.className='alert bad';}
-      else{alertEl.textContent='✓ ปกติ';alertEl.className='alert good';}
-      sub.textContent=`${s.online?'กล้องออนไลน์':'ไม่พบกล้อง'} · ${s.fps} fps · ROI ${s.roi_pct}% · thr ${s.thr??'-'}`;
-    }catch(e){}},700));
-
-  q('.cfg').onclick=()=>q('.panel').classList.toggle('show');
-  q('.full').onclick=()=>view.requestFullscreen&&view.requestFullscreen();
-  q('.del').onclick=()=>{d.closed=true;d.timers.forEach(clearInterval);img.src='';card.remove();devices.delete(ip);persist();refresh();};
+function toast(msg, kind = 'ok') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + kind;
+  el.textContent = msg;
+  $('toasts').appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .25s'; setTimeout(() => el.remove(), 260); }, 3200);
 }
-document.getElementById('f').onsubmit=e=>{e.preventDefault();const i=document.getElementById('ip');addDevice(i.value);i.value='';};
-JSON.parse(localStorage.getItem(KEY)||'[]').forEach(addDevice); refresh();
+
+let confirmCb = null;
+function askConfirm(title, msg, onOk) {
+  $('c-title').textContent = title;
+  $('c-msg').textContent = msg;
+  confirmCb = onOk;
+  $('cmodal').classList.add('open');
+}
+$('c-cancel').onclick = () => { $('cmodal').classList.remove('open'); confirmCb = null; };
+$('c-ok').onclick = () => { $('cmodal').classList.remove('open'); if (confirmCb) confirmCb(); confirmCb = null; };
+
+function persistDevices() {
+  const list = [...devices.values()].map(d => ({ ip: d.ip, name: d.name }));
+  localStorage.setItem(KEY, JSON.stringify(list));
+}
+
+function updateHeaderStats() {
+  let online = 0, totalObj = 0;
+  for (const d of devices.values()) {
+    if (d.online) {
+      online++;
+      totalObj += d.objects || 0;
+    }
+  }
+  $('tab-live-cnt').textContent = devices.size;
+  $('hdr-online').textContent = `${online}/${devices.size}`;
+  $('hdr-obj').textContent = totalObj;
+  $('hdr-alert').classList.toggle('show', totalObj > 0);
+  $('live-empty').style.display = devices.size ? 'none' : 'block';
+  $('side-cnt').textContent = devices.size;
+  $('side-empty').style.display = devices.size ? 'none' : 'block';
+}
+
+// ----- เลือกอุปกรณ์ที่จะแสดงบนจอ -----
+const SEL_KEY = 'esp32cam_selected';
+let currentIp = null;
+function rearmDevice(ip) {
+  const d = devices.get(ip);
+  if (!d || !d.viewedLatched) return;
+  d.viewedLatched = false;
+  d.latched = false;
+  fetch(`/api/rearm?ip=${encodeURIComponent(ip)}`).catch(() => {});
+}
+function selectDevice(ip) {
+  if (!devices.has(ip)) return;
+  const prevIp = currentIp;
+  if (prevIp && prevIp !== ip) rearmDevice(prevIp);
+  currentIp = ip;
+  localStorage.setItem(SEL_KEY, ip);
+  for (const d of devices.values()) d.setActive(d.ip === ip);
+  const cur = devices.get(ip);
+  if (cur && (cur.latched || cur.objects > 0)) cur.viewedLatched = true;
+}
+$('hdr-alert').onclick = () => {
+  const hit = [...devices.values()].find(d => d.online && d.objects > 0);
+  if (hit) { switchTab('live'); selectDevice(hit.ip); }
+};
+
+function switchTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+  $('view-live').style.display = tab === 'live' ? 'block' : 'none';
+  $('view-history').style.display = tab === 'history' ? 'block' : 'none';
+  if (tab === 'history') {
+    $('hist-new-dot').classList.remove('show');
+    loadCaptures();
+  }
+}
+document.querySelectorAll('.tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+$('btn-see-all-hist').onclick = () => switchTab('history');
+
+const stageEl = $('stage');
+const devListEl = $('dev-list');
+
+function syncDeviceNameToServer(ip, name) {
+  return fetch(`/api/set?ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name || ip)}`);
+}
+
+function addDevice(rawIp, rawName = '') {
+  const ip = cleanIp(rawIp);
+  if (!ip || devices.has(ip)) return;
+  const name = (rawName || '').trim() || ip;
+
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.innerHTML = `
+    <div class="card-top">
+      <div class="dev-title">
+        <div class="dev-name-wrap">
+          <span class="dev-name" title="${esc(name)}">${esc(name)}</span>
+          <button class="edit-name-btn" title="เปลี่ยนชื่อเครื่อง">✏️</button>
+        </div>
+        <span class="ip-chip">${esc(ip)}</span>
+      </div>
+      <div class="card-badges">
+        <span class="st-pill black"><span class="dot"></span><span class="st">ไม่ส่งภาพ</span></span>
+        <span class="det-pill good">—</span>
+      </div>
+    </div>
+    <div class="view">
+      <img alt="">
+      <div class="view-chip">ผลลัพธ์</div>
+      <div class="flash"></div>
+      <div class="overlay"><div class="spin"></div><span>กำลังเชื่อมต่อกล้อง ${esc(ip)}</span></div>
+    </div>
+    <div class="card-foot">
+      <div class="tele">
+        <span class="sub">รอข้อมูล...</span>
+        <button class="tele-cap" title="ดูประวัติภาพของเครื่องนี้">🗂️ <span class="cap-cnt">0</span> ภาพ</button>
+      </div>
+      <div class="btns">
+        <select class="sel vw">
+          <option value="result">ผลลัพธ์</option>
+          <option value="overlay">พื้นที่ตรวจ</option>
+          <option value="mask">ส่วนที่ต่าง</option>
+          <option value="gray">Gray</option>
+        </select>
+        <button class="btn-ok snap" title="บันทึกภาพตอนนี้">📸 บันทึก</button>
+        <button class="btn-ghost cfg" title="ตั้งค่าการตรวจจับและการบันทึก">⚙</button>
+        <button class="btn-ghost full" title="เต็มจอ">⛶</button>
+        <button class="btn-danger del" title="ลบกล้อง">ลบ</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="panel-sec">
+        <div class="panel-title">การบันทึกภาพอัตโนมัติ</div>
+        <div class="row"><span>บันทึกอัตโนมัติเมื่อพบวัตถุ</span><input type="checkbox" data-k="auto_save" style="width:auto;justify-self:start"><b></b></div>
+        <div style="font-size:11px;color:var(--mute);margin-top:4px">บันทึก 1 ภาพต่อครั้ง จนกว่าจะไม่พบวัตถุ หรือเข้าดูแล้วออก</div>
+      </div>
+      <div class="panel-sec">
+        <div class="panel-title">พารามิเตอร์ตรวจจับ</div>
+        ${SL.map(s => `<div class="row"><span>${s[1]}</span><input type="range" data-k="${s[0]}" min="${s[2]}" max="${s[3]}"><b></b></div>`).join('')}
+        <div class="row"><span>Convex Hull (ถมขอบ ROI)</span><input type="checkbox" data-k="hull" style="width:auto;justify-self:start"><b></b></div>
+      </div>
+    </div>
+  `;
+  stageEl.appendChild(card);
+
+  // รายการในแถบด้านขวา
+  const item = document.createElement('div');
+  item.className = 'dev-item';
+  item.innerHTML = `
+    <span class="di-dot"></span>
+    <div class="di-main">
+      <div class="di-name" title="${esc(name)}">${esc(name)}</div>
+      <div class="di-ip">${esc(ip)} · <span class="di-cap">0</span> ภาพ</div>
+    </div>
+    <span class="di-alert" title="ตรวจพบสิ่งแปลกปลอม">⚠ <span class="di-obj">0</span></span>
+  `;
+  devListEl.appendChild(item);
+  item.onclick = () => selectDevice(ip);
+  const diDot = item.querySelector('.di-dot'), diName = item.querySelector('.di-name'), diCap = item.querySelector('.di-cap'), diObj = item.querySelector('.di-obj');
+
+  const q = s => card.querySelector(s);
+  const img = q('.view img'), stEl = q('.st'), stPill = q('.st-pill'), ov = q('.overlay');
+  const detPill = q('.det-pill'), sub = q('.sub'), vw = q('.vw'), vchip = q('.view-chip');
+  const capCntEl = q('.cap-cnt'), nameEl = q('.dev-name'), flashEl = q('.flash');
+
+  const d = { ip, name, closed: false, active: false, online: false, objects: 0, latched: false, viewedLatched: false, lastCapCount: null, timers: [] };
+  devices.set(ip, d);
+  persistDevices();
+  updateHeaderStats();
+
+  const applyLights = () => {
+    const alert = d.online && d.objects > 0;
+    item.classList.toggle('online', d.online && !alert);
+    item.classList.toggle('alerting', alert);
+    diObj.textContent = d.objects;
+    if (!d.online) {
+      stPill.className = 'st-pill black';
+      stEl.textContent = 'ไม่ส่งภาพ';
+      diDot.title = 'ไม่ส่งภาพเข้ามา';
+      detPill.textContent = '—';
+      detPill.className = 'det-pill good';
+      card.classList.remove('detecting');
+    } else if (alert) {
+      stPill.className = 'st-pill red';
+      stEl.textContent = 'พบสิ่งแปลกปลอม';
+      diDot.title = 'พบสิ่งแปลกปลอม';
+      detPill.textContent = `⚠ พบ ${d.objects} จุด`;
+      detPill.className = 'det-pill bad';
+      card.classList.add('detecting');
+    } else {
+      stPill.className = 'st-pill green';
+      stEl.textContent = 'ส่งภาพปกติ';
+      diDot.title = 'ส่งภาพเข้ามาปกติ';
+      detPill.textContent = '✓ ปกติ';
+      detPill.className = 'det-pill good';
+      card.classList.remove('detecting');
+    }
+  };
+  applyLights();
+
+  const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  const src = () => `/stream?ip=${encodeURIComponent(ip)}&view=${vw.value}&t=${Date.now()}`;
+  let ovTimer = null;
+  const syncOverlay = () => {
+    if (!d.active) return;
+    if (img.naturalWidth > 10 && d.online) {
+      ov.style.display = 'none';
+      if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
+    } else if (!d.online) {
+      ov.style.display = 'flex';
+    }
+  };
+  const startStream = () => {
+    if (!d.active || d.closed) return;
+    ov.style.display = 'flex';
+    img.src = BLANK_IMG;
+    img.src = src();
+    if (ovTimer) clearInterval(ovTimer);
+    ovTimer = setInterval(() => {
+      if (d.closed || !d.active) { clearInterval(ovTimer); ovTimer = null; return; }
+      if (img.naturalWidth > 10) {
+        d.online = true;
+        ov.style.display = 'none';
+        applyLights();
+        updateHeaderStats();
+        clearInterval(ovTimer);
+        ovTimer = null;
+      }
+    }, 150);
+  };
+
+  // สตรีมภาพเฉพาะเครื่องที่เลือกอยู่ (เครื่องอื่นยังตรวจจับ/บันทึกภาพต่อผ่านการ poll สถานะ)
+  d.setActive = on => {
+    d.active = on;
+    card.classList.toggle('active', on);
+    item.classList.toggle('active', on);
+    if (on) {
+      startStream();
+    } else {
+      if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
+      img.src = BLANK_IMG;
+    }
+  };
+
+  img.onload = () => {
+    if (!d.active || img.naturalWidth <= 10) return;
+    d.online = true;
+    ov.style.display = 'none';
+    if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
+    applyLights();
+    updateHeaderStats();
+  };
+  img.onerror = () => {
+    if (d.closed || !d.active) return;
+    d.online = false;
+    ov.style.display = 'flex';
+    applyLights();
+    updateHeaderStats();
+    setTimeout(() => { if (!d.closed && d.active) startStream(); }, 2000);
+  };
+
+  // Sync device name first, then load settings
+  syncDeviceNameToServer(ip, name)
+    .then(r => r.json())
+    .then(p => {
+      card.querySelectorAll('[data-k]').forEach(i => {
+        const k = i.dataset.k;
+        if (i.type === 'checkbox') i.checked = !!p[k];
+        else { i.value = p[k]; if (i.nextElementSibling) i.nextElementSibling.textContent = p[k]; }
+      });
+    })
+    .catch(() => {});
+
+  vw.onchange = () => {
+    vchip.textContent = VIEW_LABEL[vw.value] || vw.value;
+    if (d.active) startStream();
+  };
+
+  // Rename
+  q('.edit-name-btn').onclick = () => {
+    const nn = prompt(`ตั้งชื่อเครื่องสำหรับ ${ip}:`, d.name);
+    if (nn === null) return;
+    d.name = nn.trim() || ip;
+    nameEl.textContent = d.name;
+    nameEl.title = d.name;
+    diName.textContent = d.name;
+    diName.title = d.name;
+    persistDevices();
+    syncDeviceNameToServer(ip, d.name).then(() => toast(`บันทึกชื่อเครื่อง "${d.name}" แล้ว`));
+  };
+
+  // Parameter sliders
+  let setTimer;
+  card.querySelectorAll('[data-k]').forEach(i => {
+    i.oninput = () => {
+      const k = i.dataset.k;
+      const v = i.type === 'checkbox' ? (i.checked ? 1 : 0) : i.value;
+      if (i.type !== 'checkbox' && i.nextElementSibling) i.nextElementSibling.textContent = v;
+      clearTimeout(setTimer);
+      setTimer = setTimeout(() => fetch(`/api/set?ip=${encodeURIComponent(ip)}&${k}=${v}`), 120);
+    };
+  });
+
+  // Manual snapshot
+  q('.snap').onclick = async () => {
+    flashEl.classList.add('go');
+    setTimeout(() => flashEl.classList.remove('go'), 60);
+    try {
+      const r = await fetch(`/api/capture?ip=${encodeURIComponent(ip)}`);
+      if (!r.ok) throw new Error('ยังไม่มีภาพจากกล้อง');
+      const rec = await r.json();
+      toast(`📸 บันทึกภาพจาก "${rec.name}" แล้ว`, 'ok');
+      d.lastCapCount = (d.lastCapCount || 0) + 1;
+      capCntEl.textContent = d.lastCapCount;
+      loadCaptures(true);
+    } catch (e) {
+      toast('ไม่สามารถบันทึกภาพได้ (กล้องยังไม่ออนไลน์)', 'warn');
+    }
+  };
+
+  // Jump to history filtered for this device
+  q('.tele-cap').onclick = () => {
+    selectedIp = ip;
+    switchTab('history');
+  };
+
+  // Poll status
+  d.timers.push(setInterval(async () => {
+    try {
+      const s = await (await fetch(`/api/status?ip=${encodeURIComponent(ip)}`)).json();
+      d.online = !!s.online;
+      d.objects = d.online ? (s.objects || 0) : 0;
+      d.latched = !!s.latched;
+      if (d.active && (d.latched || d.objects > 0)) d.viewedLatched = true;
+      applyLights();
+      syncOverlay();
+      sub.textContent = `${d.online ? 'ส่งภาพปกติ' : 'ไม่ส่งภาพ'} · ${s.fps} fps · ROI ${s.roi_pct}% · thr ${s.thr ?? '-'}`;
+      if (typeof s.capture_count === 'number') {
+        if (d.lastCapCount !== null && s.capture_count > d.lastCapCount) {
+          toast(`⚠ ${d.name}: ตรวจพบ ${d.objects} จุด (บันทึกภาพแล้ว)`, 'warn');
+          loadCaptures(true);
+        }
+        d.lastCapCount = s.capture_count;
+        capCntEl.textContent = s.capture_count;
+        diCap.textContent = s.capture_count;
+      }
+      updateHeaderStats();
+    } catch (e) {
+      d.online = false;
+      d.objects = 0;
+      applyLights();
+      syncOverlay();
+      updateHeaderStats();
+    }
+  }, 800));
+
+  q('.cfg').onclick = () => q('.panel').classList.toggle('show');
+  q('.full').onclick = () => q('.view').requestFullscreen && q('.view').requestFullscreen();
+  q('.del').onclick = () => {
+    askConfirm('ลบกล้องออกจากหน้ามอนิเตอร์', `ต้องการลบ "${d.name}" (${ip}) ออกจากจอมอนิเตอร์หรือไม่? (ภาพประวัติที่บันทึกไว้จะยังคงอยู่)`, () => {
+      d.closed = true;
+      if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
+      d.timers.forEach(clearInterval);
+      img.src = BLANK_IMG;
+      card.remove();
+      item.remove();
+      devices.delete(ip);
+      persistDevices();
+      if (currentIp === ip) {
+        currentIp = null;
+        const next = devices.keys().next().value;
+        if (next) selectDevice(next);
+      }
+      updateHeaderStats();
+    });
+  };
+
+  if (!currentIp) selectDevice(ip);
+}
+
+$('add-form').onsubmit = e => {
+  e.preventDefault();
+  const ipInp = $('dev-ip'), nameInp = $('dev-name');
+  const ip = cleanIp(ipInp.value);
+  addDevice(ipInp.value, nameInp.value);
+  if (devices.has(ip)) selectDevice(ip);
+  ipInp.value = '';
+  nameInp.value = '';
+};
+
+// ---------------- History & Captures ----------------
+async function loadCaptures(silent = false) {
+  try {
+    const lim = (silent && activeTab !== 'history') ? 6 : 1000;
+    const res = await fetch(`/api/captures?limit=${lim}`);
+    const data = await res.json();
+    if (knownTotalAll !== null && data.total_all > knownTotalAll && activeTab !== 'history') {
+      $('hist-new-dot').classList.add('show');
+    }
+    knownTotalAll = data.total_all;
+    historyData = data;
+    $('tab-hist-cnt').textContent = data.total_all || 0;
+    renderRecentStrip();
+    if (activeTab === 'history' || !silent) {
+      renderHistory();
+    }
+  } catch (e) {}
+}
+
+function renderRecentStrip() {
+  const box = $('recent-box'), list = $('recent-list');
+  const recent = (historyData.items || []).slice(0, 6);
+  if (!recent.length) { box.classList.remove('show'); return; }
+  box.classList.add('show');
+  list.innerHTML = recent.map((it, idx) => {
+    const dev = devices.get(it.ip);
+    const dname = dev ? dev.name : (it.name || it.ip);
+    const timeOnly = (it.ts || '').slice(11, 19);
+    const badge = it.manual
+      ? `<span class="tag-man">📸 เอง</span>`
+      : `<span class="tag-obj">⚠ ${it.objects} จุด</span>`;
+    return `
+      <div class="recent-item" data-idx="${idx}">
+        <img src="/captures/${encodeURIComponent(it.file)}" alt="" loading="lazy">
+        <div class="recent-meta">
+          <div class="r-name" title="${esc(dname)} (${esc(it.ip)})">${esc(dname)}</div>
+          <div class="r-sub">${badge}<span>${esc(timeOnly)}</span></div>
+        </div>
+      </div>
+    `;
+  }).join('');
+  list.querySelectorAll('.recent-item').forEach(el => {
+    el.onclick = () => {
+      filteredItems = historyData.items || [];
+      openModal(parseInt(el.dataset.idx, 10));
+    };
+  });
+}
+
+function resolveDevName(ip, fallback) {
+  const d = devices.get(ip);
+  return d ? d.name : (fallback || ip);
+}
+
+function renderHistory() {
+  const all = historyData.items || [];
+  const devs = historyData.devices || [];
+
+  // KPIs
+  const autoCnt = all.filter(x => !x.manual).length;
+  const manCnt = all.length - autoCnt;
+  $('kpi-total').textContent = historyData.total_all ?? all.length;
+  $('kpi-auto-man').textContent = `อัตโนมัติ ${autoCnt} · บันทึกเอง ${manCnt}`;
+  $('kpi-devs').textContent = devs.length;
+  if (devs.length) {
+    const top = [...devs].sort((a, b) => b.count - a.count)[0];
+    $('kpi-top-cnt').textContent = `${top.count} ภาพ`;
+    $('kpi-top-name').textContent = `${resolveDevName(top.ip, top.name)} (${top.ip})`;
+  } else {
+    $('kpi-top-cnt').textContent = '-';
+    $('kpi-top-name').textContent = 'ยังไม่มีข้อมูล';
+  }
+
+  // Device filter pills
+  const pillsEl = $('dev-pills');
+  let pillsHtml = `<button class="dev-pill ${selectedIp === '' ? 'active' : ''}" data-ip="">ทุกเครื่อง <span class="d-cnt">${all.length}</span></button>`;
+  for (const dv of devs) {
+    const nm = resolveDevName(dv.ip, dv.name);
+    const label = nm === dv.ip ? dv.ip : `${nm} (${dv.ip})`;
+    pillsHtml += `<button class="dev-pill ${selectedIp === dv.ip ? 'active' : ''}" data-ip="${esc(dv.ip)}">${esc(label)} <span class="d-cnt">${dv.count}</span></button>`;
+  }
+  pillsEl.innerHTML = pillsHtml;
+  pillsEl.querySelectorAll('.dev-pill').forEach(b => {
+    b.onclick = () => { selectedIp = b.dataset.ip; renderHistory(); };
+  });
+
+  // Apply filters
+  const fDate = $('f-date').value;
+  const fType = $('f-type').value;
+  const fSort = $('f-sort').value;
+  const fSearch = $('f-search').value.trim().toLowerCase();
+
+  let items = all.filter(it => {
+    if (selectedIp && it.ip !== selectedIp) return false;
+    if (fDate && !(it.ts || '').startsWith(fDate)) return false;
+    if (fType === 'auto' && it.manual) return false;
+    if (fType === 'manual' && !it.manual) return false;
+    if (fSearch) {
+      const nm = resolveDevName(it.ip, it.name).toLowerCase();
+      const hay = `${nm} ${it.ip} ${it.ts}`.toLowerCase();
+      if (!hay.includes(fSearch)) return false;
+    }
+    return true;
+  });
+
+  if (fSort === 'oldest') items = [...items].reverse();
+  else if (fSort === 'most') items = [...items].sort((a, b) => (b.objects - a.objects) || (b.epoch - a.epoch));
+
+  filteredItems = items;
+  $('kpi-shown').textContent = items.length;
+  $('kpi-filter-desc').textContent = selectedIp ? `เครื่อง: ${resolveDevName(selectedIp, selectedIp)}` : 'ทุกเครื่อง';
+  $('btn-hist-clear').textContent = selectedIp ? `🗑 ล้างประวัติเครื่องนี้` : `🗑 ล้างประวัติทั้งหมด`;
+
+  const hGrid = $('hist-grid'), hEmpty = $('hist-empty');
+  if (!items.length) {
+    hGrid.innerHTML = '';
+    hEmpty.style.display = 'block';
+    return;
+  }
+  hEmpty.style.display = 'none';
+
+  hGrid.innerHTML = items.map((it, idx) => {
+    const nm = resolveDevName(it.ip, it.name);
+    const imgUrl = `/captures/${encodeURIComponent(it.file)}`;
+    const badge = it.manual
+      ? `<span class="hbadge man">📸 บันทึกเอง${it.objects > 0 ? ` · ${it.objects} จุด` : ''}</span>`
+      : `<span class="hbadge auto">⚠ พบ ${it.objects} จุด</span>`;
+    return `
+      <div class="hcard">
+        <div class="hthumb" data-idx="${idx}">
+          <img src="${imgUrl}" alt="" loading="lazy">
+          <span class="hsrc" title="${esc(nm)} (${esc(it.ip)})">📷 ${esc(nm)}</span>
+          ${badge}
+        </div>
+        <div class="hbody">
+          <div class="htitle">
+            <b title="${esc(nm)}">${esc(nm)}</b>
+            <span class="ip-chip">${esc(it.ip)}</span>
+          </div>
+          <div class="htime">🕒 ${esc(it.ts)}</div>
+          <div class="hmeta">
+            <span>ROI: ${it.roi_pct}%</span>
+            <span>Thr: ${it.thr ?? '-'}</span>
+          </div>
+        </div>
+        <div class="hfoot">
+          <button class="btn-ghost h-view" data-idx="${idx}">🔍 ดูขยาย</button>
+          <a class="btn-ghost" href="${imgUrl}" download="${esc(it.file)}">⬇ โหลด</a>
+          <button class="btn-danger h-del" data-id="${esc(it.id)}">🗑 ลบ</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  hGrid.querySelectorAll('.hthumb, .h-view').forEach(el => {
+    el.onclick = () => openModal(parseInt(el.dataset.idx, 10));
+  });
+  hGrid.querySelectorAll('.h-del').forEach(el => {
+    el.onclick = () => deleteOneCapture(el.dataset.id);
+  });
+}
+
+async function deleteOneCapture(id) {
+  askConfirm('ลบภาพที่บันทึก', 'ต้องการลบภาพนี้ออกจากประวัติอย่างถาวรหรือไม่?', async () => {
+    await fetch(`/api/capture_delete?id=${encodeURIComponent(id)}`);
+    toast('ลบภาพเรียบร้อย');
+    closeModal();
+    await loadCaptures();
+  });
+}
+
+$('f-date').onchange = renderHistory;
+$('f-type').onchange = renderHistory;
+$('f-sort').onchange = renderHistory;
+$('f-search').oninput = renderHistory;
+$('btn-today').onclick = () => {
+  const now = new Date();
+  const y = now.getFullYear(), m = String(now.getMonth() + 1).padStart(2, '0'), d = String(now.getDate()).padStart(2, '0');
+  $('f-date').value = `${y}-${m}-${d}`;
+  renderHistory();
+};
+$('btn-all-date').onclick = () => { $('f-date').value = ''; renderHistory(); };
+$('btn-hist-refresh').onclick = () => loadCaptures();
+$('btn-hist-clear').onclick = () => {
+  const targetDesc = selectedIp ? `ของเครื่อง "${resolveDevName(selectedIp, selectedIp)}" (${selectedIp})` : 'ทั้งหมดทุกเครื่อง';
+  askConfirm('ล้างประวัติภาพ', `ต้องการลบภาพที่บันทึก${targetDesc} อย่างถาวรหรือไม่?`, async () => {
+    const q = selectedIp ? `ip=${encodeURIComponent(selectedIp)}` : 'all=1';
+    await fetch(`/api/capture_delete?${q}`);
+    toast('ล้างประวัติเรียบร้อย');
+    await loadCaptures();
+  });
+};
+
+// Lightbox Modal
+let modalViewedIp = null;
+function rearmAfterModal(ip) {
+  if (!ip) return;
+  const d = devices.get(ip);
+  if (d) { d.viewedLatched = false; d.latched = false; }
+  fetch(`/api/rearm?ip=${encodeURIComponent(ip)}`).catch(() => {});
+}
+function closeModal() {
+  if (!$('modal').classList.contains('open')) return;
+  $('modal').classList.remove('open');
+  const ip = modalViewedIp;
+  modalViewedIp = null;
+  rearmAfterModal(ip);
+}
+function openModal(idx) {
+  if (idx < 0 || idx >= filteredItems.length) return;
+  modalIndex = idx;
+  const it = filteredItems[idx];
+  if (modalViewedIp && modalViewedIp !== it.ip) rearmAfterModal(modalViewedIp);
+  modalViewedIp = it.ip;
+  const nm = resolveDevName(it.ip, it.name);
+  const imgUrl = `/captures/${encodeURIComponent(it.file)}`;
+  $('m-img').src = imgUrl;
+  $('m-title').textContent = nm;
+  $('m-sub').textContent = `IP: ${it.ip} · ภาพที่ ${idx + 1} / ${filteredItems.length}`;
+  $('m-kv').innerHTML = `
+    <div class="kv"><span>เครื่องที่มา</span><b>${esc(nm)} (${esc(it.ip)})</b></div>
+    <div class="kv"><span>วัน-เวลา</span><b>${esc(it.ts)}</b></div>
+    <div class="kv"><span>ประเภท</span><b>${it.manual ? '📸 บันทึกด้วยตนเอง' : '⚠ ตรวจพบอัตโนมัติ'}</b></div>
+    <div class="kv"><span>สิ่งแปลกปลอมที่พบ</span><b>${it.objects} จุด</b></div>
+    <div class="kv"><span>พื้นที่ ROI / Threshold</span><b>${it.roi_pct}% / ${it.thr ?? '-'}</b></div>
+  `;
+  const boxes = it.boxes || [];
+  $('m-boxes').innerHTML = boxes.length
+    ? boxes.map((b, i) => `<div class="box-item">#${i + 1}: x=${b[0]}, y=${b[1]}, ขนาด ${b[2]}×${b[3]} px</div>`).join('')
+    : '<div style="font-size:12px;color:var(--mute)">ไม่มีกรอบวัตถุ (บันทึกภาพปกติ)</div>';
+  $('m-dl').href = imgUrl;
+  $('m-dl').download = it.file;
+  $('m-filter-dev').onclick = () => {
+    selectedIp = it.ip;
+    closeModal();
+    switchTab('history');
+  };
+  $('m-del').onclick = () => deleteOneCapture(it.id);
+  $('m-prev').disabled = idx <= 0;
+  $('m-next').disabled = idx >= filteredItems.length - 1;
+  $('modal').classList.add('open');
+}
+$('m-close').onclick = closeModal;
+$('modal').onclick = e => { if (e.target === $('modal')) closeModal(); };
+$('m-prev').onclick = () => openModal(modalIndex - 1);
+$('m-next').onclick = () => openModal(modalIndex + 1);
+document.addEventListener('keydown', e => {
+  if (!$('modal').classList.contains('open')) return;
+  if (e.key === 'Escape') closeModal();
+  if (e.key === 'ArrowLeft') openModal(modalIndex - 1);
+  if (e.key === 'ArrowRight') openModal(modalIndex + 1);
+});
+
+// Init saved devices (supports legacy string array or {ip, name} array)
+const saved = JSON.parse(localStorage.getItem(KEY) || '[]');
+saved.forEach(item => {
+  if (typeof item === 'string') addDevice(item, item);
+  else if (item && item.ip) addDevice(item.ip, item.name || item.ip);
+});
+const savedSel = localStorage.getItem(SEL_KEY);
+if (savedSel && devices.has(savedSel)) selectDevice(savedSel);
+updateHeaderStats();
+loadCaptures();
+setInterval(() => loadCaptures(true), 6000);
 </script>
 </body>
 </html>

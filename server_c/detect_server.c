@@ -17,10 +17,12 @@
 #include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
 #include <ctype.h>
+#include <time.h>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
@@ -98,31 +100,42 @@ static uint32_t boxsum(const Det *d, const uint32_t *I, int x, int y, int r, int
     return I[y1 * S + x1] - I[y0 * S + x1] - I[y1 * S + x0] + I[y0 * S + x0];
 }
 
-/* erode/dilate สี่เหลี่ยมรัศมี r (ภาพ 0/1) */
+/* erode/dilate สี่เหลี่ยมรัศมี r (ภาพ 0/1) แบบ O(W*H) */
 static void morph(Det *d, uint8_t *a, int r, int erode) {
     int W = d->W, H = d->H;
     if (r <= 0) return;
-    for (int y = 0; y < H; y++)
-        for (int x = 0; x < W; x++) {
-            uint8_t v = erode ? 1 : 0;
-            int x0 = x - r < 0 ? 0 : x - r, x1 = x + r >= W ? W - 1 : x + r;
-            for (int xx = x0; xx <= x1; xx++) {
-                uint8_t p = a[y * W + xx];
-                if (erode) { if (!p) { v = 0; break; } }
-                else if (p) { v = 1; break; }
-            }
-            d->tmpb[y * W + x] = v;
-        }
+    uint8_t tgt = erode ? 0 : 1;
+    int rx = r < W ? r : W - 1;
     for (int y = 0; y < H; y++) {
-        int y0 = y - r < 0 ? 0 : y - r, y1 = y + r >= H ? H - 1 : y + r;
+        const uint8_t *row = a + y * W;
+        uint8_t *dst = d->tmpb + y * W;
+        int cnt = 0;
+        for (int xx = 0; xx <= rx; xx++) if (row[xx] == tgt) cnt++;
         for (int x = 0; x < W; x++) {
-            uint8_t v = erode ? 1 : 0;
-            for (int yy = y0; yy <= y1; yy++) {
-                uint8_t p = d->tmpb[yy * W + x];
-                if (erode) { if (!p) { v = 0; break; } }
-                else if (p) { v = 1; break; }
-            }
-            a[y * W + x] = v;
+            dst[x] = erode ? (cnt == 0) : (cnt > 0);
+            int add = x + r + 1, rem = x - r;
+            if (add < W && row[add] == tgt) cnt++;
+            if (rem >= 0 && row[rem] == tgt) cnt--;
+        }
+    }
+    int *col = (int *)d->stk;
+    memset(col, 0, (size_t)W * sizeof(int));
+    int ry = r < H ? r : H - 1;
+    for (int yy = 0; yy <= ry; yy++) {
+        const uint8_t *src = d->tmpb + yy * W;
+        for (int x = 0; x < W; x++) if (src[x] == tgt) col[x]++;
+    }
+    for (int y = 0; y < H; y++) {
+        uint8_t *dst = a + y * W;
+        for (int x = 0; x < W; x++) dst[x] = erode ? (col[x] == 0) : (col[x] > 0);
+        int add = y + r + 1, rem = y - r;
+        if (add < H) {
+            const uint8_t *sadd = d->tmpb + add * W;
+            for (int x = 0; x < W; x++) if (sadd[x] == tgt) col[x]++;
+        }
+        if (rem >= 0) {
+            const uint8_t *srem = d->tmpb + rem * W;
+            for (int x = 0; x < W; x++) if (srem[x] == tgt) col[x]--;
         }
     }
 }
@@ -392,8 +405,15 @@ static const char *VIEW_NAMES[V_COUNT] = {"result", "overlay", "mask", "gray"};
 
 typedef struct Worker {
     char ip[64];
+    char name[96];
     volatile int running, online;
     Params p;
+    int auto_save, cooldown;
+    int prev_objects;
+    int cap_latched;
+    ULONGLONG last_cap_ms, clear_since_ms;
+    int cap_count;
+    char last_cap_ts[40];
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv_frame, cv_out;
     uint8_t *jin; size_t jin_len, jin_cap; unsigned fseq;
@@ -412,10 +432,284 @@ static void wcb(void *ctx, void *data, int size) {
     MemBuf *m = (MemBuf *)ctx;
     if (m->n + size > m->cap) {
         m->cap = (m->n + size) * 2;
+        if (m->cap < 256) m->cap = 256;
         m->d = realloc(m->d, m->cap);
     }
     memcpy(m->d + m->n, data, size);
     m->n += size;
+}
+
+static void mb_printf(MemBuf *m, const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    int need = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (need > 0) {
+        if (m->n + (size_t)need + 1 > m->cap) {
+            m->cap = (m->n + (size_t)need + 1) * 2;
+            if (m->cap < 512) m->cap = 512;
+            m->d = realloc(m->d, m->cap);
+        }
+        vsnprintf((char *)m->d + m->n, (size_t)need + 1, fmt, ap2);
+        m->n += (size_t)need;
+    }
+    va_end(ap2);
+}
+
+static void mb_json_str(MemBuf *m, const char *s) {
+    wcb(m, "\"", 1);
+    if (s) {
+        for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+            unsigned char c = *p;
+            if (c == '"' || c == '\\') { char e[2] = {'\\', (char)c}; wcb(m, e, 2); }
+            else if (c == '\n') wcb(m, "\\n", 2);
+            else if (c == '\r') wcb(m, "\\r", 2);
+            else if (c == '\t') wcb(m, "\\t", 2);
+            else if (c < 0x20) { char e[7]; snprintf(e, sizeof(e), "\\u%04x", c); wcb(m, e, 6); }
+            else wcb(m, &c, 1);
+        }
+    }
+    wcb(m, "\"", 1);
+}
+
+/* ======================================================================
+ *  Capture History (บันทึกภาพเมื่อตรวจพบสิ่งแปลกปลอม พร้อมชื่อเครื่อง/IP)
+ * ====================================================================== */
+#define CAPTURES_DIR "captures"
+#define HISTORY_FILE "captures/history.jsonl"
+
+typedef struct {
+    char id[128];
+    char file[144];
+    char ip[64];
+    char name[96];
+    char ts[40];
+    long long epoch;
+    int objects;
+    float roi_pct, thr;
+    int manual;
+    int nbox;
+    Box box[MAXOBJ];
+} CapRec;
+
+static CapRec *cap_recs = NULL;
+static size_t cap_cnt = 0, cap_cap = 0;
+static unsigned cap_seq = 0;
+static CRITICAL_SECTION cap_cs;
+
+static void cap_push_mem(const CapRec *r) {
+    if (cap_cnt == cap_cap) {
+        cap_cap = cap_cap ? cap_cap * 2 : 128;
+        cap_recs = realloc(cap_recs, cap_cap * sizeof(CapRec));
+    }
+    cap_recs[cap_cnt++] = *r;
+}
+
+static void cap_to_json(MemBuf *m, const CapRec *r) {
+    mb_printf(m, "{\"id\":"); mb_json_str(m, r->id);
+    mb_printf(m, ",\"file\":"); mb_json_str(m, r->file);
+    mb_printf(m, ",\"ip\":"); mb_json_str(m, r->ip);
+    mb_printf(m, ",\"name\":"); mb_json_str(m, r->name[0] ? r->name : r->ip);
+    mb_printf(m, ",\"ts\":"); mb_json_str(m, r->ts);
+    mb_printf(m, ",\"epoch\":%lld,\"objects\":%d,\"roi_pct\":%.1f,", r->epoch, r->objects, r->roi_pct);
+    if (r->thr > 0.0f) mb_printf(m, "\"thr\":%.1f,", r->thr);
+    else mb_printf(m, "\"thr\":null,");
+    mb_printf(m, "\"manual\":%s,\"boxes\":[", r->manual ? "true" : "false");
+    for (int k = 0; k < r->nbox; k++)
+        mb_printf(m, "%s[%d,%d,%d,%d]", k ? "," : "", r->box[k].x, r->box[k].y, r->box[k].w, r->box[k].h);
+    mb_printf(m, "]}");
+}
+
+static int jget_str(const char *line, const char *key, char *out, size_t outn) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(line, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < outn) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n') out[i++] = '\n';
+            else if (*p == 'r') out[i++] = '\r';
+            else if (*p == 't') out[i++] = '\t';
+            else out[i++] = *p;
+            p++;
+        } else {
+            out[i++] = *p++;
+        }
+    }
+    out[i] = 0;
+    return 1;
+}
+
+static int jget_num(const char *line, const char *key, double *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(line, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    if (strncmp(p, "null", 4) == 0) return 0;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; return 1; }
+    if (strncmp(p, "false", 5) == 0) { *out = 0; return 1; }
+    *out = atof(p);
+    return 1;
+}
+
+static void jget_boxes(const char *line, CapRec *r) {
+    r->nbox = 0;
+    const char *p = strstr(line, "\"boxes\":[");
+    if (!p) return;
+    p += 9;
+    while (*p && *p != ']' && r->nbox < MAXOBJ) {
+        if (*p == '[') {
+            int x = 0, y = 0, w = 0, h = 0;
+            if (sscanf(p, "[%d,%d,%d,%d]", &x, &y, &w, &h) == 4) {
+                r->box[r->nbox++] = (Box){x, y, w, h};
+            }
+            const char *q = strchr(p, ']');
+            if (!q) break;
+            p = q + 1;
+        } else p++;
+    }
+}
+
+static void captures_init(void) {
+    InitializeCriticalSection(&cap_cs);
+    CreateDirectoryA(CAPTURES_DIR, NULL);
+    FILE *f = fopen(HISTORY_FILE, "rb");
+    if (!f) return;
+    char line[4096];
+    while (fgets(line, sizeof(line), f)) {
+        CapRec r; memset(&r, 0, sizeof(r));
+        if (!jget_str(line, "id", r.id, sizeof(r.id))) continue;
+        if (!jget_str(line, "file", r.file, sizeof(r.file))) continue;
+        char fp[260]; snprintf(fp, sizeof(fp), "%s/%s", CAPTURES_DIR, r.file);
+        if (GetFileAttributesA(fp) == INVALID_FILE_ATTRIBUTES) continue;
+        jget_str(line, "ip", r.ip, sizeof(r.ip));
+        jget_str(line, "name", r.name, sizeof(r.name));
+        jget_str(line, "ts", r.ts, sizeof(r.ts));
+        double dv = 0;
+        if (jget_num(line, "epoch", &dv)) r.epoch = (long long)dv;
+        if (jget_num(line, "objects", &dv)) r.objects = (int)dv;
+        if (jget_num(line, "roi_pct", &dv)) r.roi_pct = (float)dv;
+        if (jget_num(line, "thr", &dv)) r.thr = (float)dv;
+        if (jget_num(line, "manual", &dv)) r.manual = (int)dv;
+        jget_boxes(line, &r);
+        cap_push_mem(&r);
+    }
+    fclose(f);
+}
+
+static int captures_count_for_ip(const char *ip, char *last_ts, size_t lts_n) {
+    int cnt = 0;
+    if (last_ts && lts_n) last_ts[0] = 0;
+    EnterCriticalSection(&cap_cs);
+    for (size_t i = 0; i < cap_cnt; i++) {
+        if (strcmp(cap_recs[i].ip, ip) == 0) {
+            cnt++;
+            if (last_ts && lts_n) {
+                strncpy(last_ts, cap_recs[i].ts, lts_n - 1);
+                last_ts[lts_n - 1] = 0;
+            }
+        }
+    }
+    LeaveCriticalSection(&cap_cs);
+    return cnt;
+}
+
+static int save_capture(const char *ip, const char *name, const uint8_t *jpg, size_t jpg_len,
+                        const Result *R, int manual, CapRec *out_rec) {
+    if (!jpg || jpg_len == 0) return 0;
+    SYSTEMTIME st; GetLocalTime(&st);
+    char safe_ip[64]; size_t j = 0;
+    for (size_t i = 0; ip[i] && j + 1 < sizeof(safe_ip); i++)
+        safe_ip[j++] = (ip[i] == '.' || ip[i] == ':') ? '_' : ip[i];
+    safe_ip[j] = 0;
+
+    CapRec r; memset(&r, 0, sizeof(r));
+    snprintf(r.ip, sizeof(r.ip), "%s", ip);
+    snprintf(r.name, sizeof(r.name), "%s", (name && name[0]) ? name : ip);
+    snprintf(r.ts, sizeof(r.ts), "%04u-%02u-%02u %02u:%02u:%02u",
+             (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay,
+             (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
+    r.epoch = (long long)time(NULL);
+    r.objects = R ? R->n : 0;
+    r.roi_pct = R ? R->roi_pct : 0.0f;
+    r.thr = (R && R->has_roi) ? R->thr : 0.0f;
+    r.manual = manual ? 1 : 0;
+    if (R) {
+        r.nbox = R->n < MAXOBJ ? R->n : MAXOBJ;
+        for (int k = 0; k < r.nbox; k++) r.box[k] = R->box[k];
+    }
+
+    EnterCriticalSection(&cap_cs);
+    unsigned seq = ++cap_seq;
+    snprintf(r.id, sizeof(r.id), "%04u%02u%02u_%02u%02u%02u_%03u_%s_%u",
+             (unsigned)(st.wYear % 10000), (unsigned)(st.wMonth % 100), (unsigned)(st.wDay % 100),
+             (unsigned)(st.wHour % 100), (unsigned)(st.wMinute % 100), (unsigned)(st.wSecond % 100),
+             (unsigned)(st.wMilliseconds % 1000), safe_ip, seq);
+    snprintf(r.file, sizeof(r.file), "%.136s.jpg", r.id);
+    LeaveCriticalSection(&cap_cs);
+
+    char fp[260];
+    snprintf(fp, sizeof(fp), "%s/%s", CAPTURES_DIR, r.file);
+    FILE *imgf = fopen(fp, "wb");
+    if (!imgf) return 0;
+    size_t wr = fwrite(jpg, 1, jpg_len, imgf);
+    fclose(imgf);
+    if (wr != jpg_len) { DeleteFileA(fp); return 0; }
+
+    MemBuf line = {0};
+    cap_to_json(&line, &r);
+    wcb(&line, "\n", 1);
+
+    EnterCriticalSection(&cap_cs);
+    cap_push_mem(&r);
+    FILE *hf = fopen(HISTORY_FILE, "ab");
+    if (hf) { fwrite(line.d, 1, line.n, hf); fclose(hf); }
+    LeaveCriticalSection(&cap_cs);
+
+    free(line.d);
+    if (out_rec) *out_rec = r;
+    return 1;
+}
+
+static int delete_captures(const char *id, const char *ip_filter, int del_all, size_t *remaining) {
+    int deleted = 0;
+    EnterCriticalSection(&cap_cs);
+    size_t keep = 0;
+    for (size_t i = 0; i < cap_cnt; i++) {
+        int match = del_all ||
+                    (id && id[0] && strcmp(cap_recs[i].id, id) == 0) ||
+                    (ip_filter && ip_filter[0] && strcmp(cap_recs[i].ip, ip_filter) == 0);
+        if (match) {
+            char fp[260];
+            snprintf(fp, sizeof(fp), "%s/%s", CAPTURES_DIR, cap_recs[i].file);
+            DeleteFileA(fp);
+            deleted++;
+        } else {
+            if (keep != i) cap_recs[keep] = cap_recs[i];
+            keep++;
+        }
+    }
+    cap_cnt = keep;
+    FILE *hf = fopen(HISTORY_FILE, "wb");
+    if (hf) {
+        MemBuf buf = {0};
+        for (size_t i = 0; i < cap_cnt; i++) {
+            buf.n = 0;
+            cap_to_json(&buf, &cap_recs[i]);
+            wcb(&buf, "\n", 1);
+            fwrite(buf.d, 1, buf.n, hf);
+        }
+        free(buf.d);
+        fclose(hf);
+    }
+    if (remaining) *remaining = cap_cnt;
+    LeaveCriticalSection(&cap_cs);
+    return deleted;
 }
 
 static SOCKET connect_cam(const char *ip) {
@@ -544,9 +838,34 @@ static unsigned __stdcall processor_thread(void *arg) {
         Result R;
         det_run(&det, rgb, W, H, &p, &R);
 
-        int need[V_COUNT];
-        for (int v = 0; v < V_COUNT; v++) need[v] = w->viewers[v] > 0;
-        need[V_RESULT] = 1;
+        ULONGLONG now = GetTickCount64();
+        int do_cap = 0;
+        char dev_name[96];
+        EnterCriticalSection(&w->cs);
+        snprintf(dev_name, sizeof(dev_name), "%s", w->name);
+        if (R.n > 0) {
+            w->clear_since_ms = 0;
+            if (w->auto_save && !w->cap_latched) {
+                do_cap = 1;
+                w->cap_latched = 1;
+                w->last_cap_ms = now;
+            }
+        } else {
+            if (w->clear_since_ms == 0) w->clear_since_ms = now;
+            else if (now - w->clear_since_ms >= 1500ULL) {
+                w->cap_latched = 0;
+            }
+        }
+        w->prev_objects = R.n;
+        LeaveCriticalSection(&w->cs);
+
+        int need[V_COUNT], any_viewer = 0;
+        for (int v = 0; v < V_COUNT; v++) {
+            need[v] = w->viewers[v] > 0;
+            if (need[v]) any_viewer = 1;
+        }
+        if (any_viewer || do_cap) need[V_RESULT] = 1;
+        int jq = do_cap ? 92 : 80;
 
         MemBuf mb[V_COUNT]; memset(mb, 0, sizeof(mb));
         int N = W * H;
@@ -566,7 +885,7 @@ static unsigned __stdcall processor_thread(void *arg) {
                     draw_roi_edge(&det, img);
                 }
                 if (v == V_RESULT) draw_boxes(img, W, H, &R);
-                stbi_write_jpg_to_func(wcb, &mb[v], W, H, 3, img, 80);
+                stbi_write_jpg_to_func(wcb, &mb[v], W, H, 3, img, (v == V_RESULT) ? jq : 80);
                 free(img);
             } else if (v == V_MASK) {
                 uint8_t *img = malloc(N);
@@ -579,7 +898,6 @@ static unsigned __stdcall processor_thread(void *arg) {
         }
         stbi_image_free(rgb);
 
-        ULONGLONG now = GetTickCount64();
         frames++;
         ULONGLONG dt = now - win_start;
         if (dt >= 1000) {
@@ -602,6 +920,19 @@ static unsigned __stdcall processor_thread(void *arg) {
         w->pseq++;
         LeaveCriticalSection(&w->cs);
         WakeAllConditionVariable(&w->cv_out);
+        if (do_cap && mb[V_RESULT].n > 0) {
+            CapRec rec;
+            if (save_capture(w->ip, dev_name, mb[V_RESULT].d, mb[V_RESULT].n, &R, 0, &rec)) {
+                EnterCriticalSection(&w->cs);
+                w->cap_count++;
+                snprintf(w->last_cap_ts, sizeof(w->last_cap_ts), "%s", rec.ts);
+                LeaveCriticalSection(&w->cs);
+            } else {
+                EnterCriticalSection(&w->cs);
+                w->cap_latched = 0;
+                LeaveCriticalSection(&w->cs);
+            }
+        }
         for (int v = 0; v < V_COUNT; v++) free(mb[v].d);
     }
     free(local);
@@ -628,6 +959,8 @@ static Worker *get_worker(const char *ip) {
                 w = calloc(1, sizeof(Worker));
                 strncpy(w->ip, ip, sizeof(w->ip) - 1);
                 w->p.flat = 8; w->p.tol = 100; w->p.margin = 0; w->p.thr = 0; w->p.area = 100; w->p.hull = 1;
+                w->auto_save = 1; w->cooldown = 5;
+                w->cap_count = captures_count_for_ip(ip, w->last_cap_ts, sizeof(w->last_cap_ts));
                 InitializeCriticalSection(&w->cs);
                 InitializeConditionVariable(&w->cv_frame);
                 InitializeConditionVariable(&w->cv_out);
@@ -661,14 +994,39 @@ static int send_all(SOCKET s, const void *data, size_t n) {
     return 1;
 }
 
-static void send_text(SOCKET s, int code, const char *ctype, const char *body) {
+static void send_buf(SOCKET s, int code, const char *ctype, const void *body, size_t bl) {
     char h[256];
-    int bl = (int)strlen(body);
     int hl = snprintf(h, sizeof(h),
-        "HTTP/1.1 %d OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-        code, ctype, bl);
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %u\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        code, code == 200 ? "OK" : "ERR", ctype, (unsigned)bl);
     send_all(s, h, hl);
-    send_all(s, body, bl);
+    if (bl) send_all(s, body, bl);
+}
+
+static void send_text(SOCKET s, int code, const char *ctype, const char *body) {
+    send_buf(s, code, ctype, body, strlen(body));
+}
+
+static int hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void url_decode(const char *src, char *dst, size_t dstn) {
+    size_t i = 0;
+    while (*src && i + 1 < dstn) {
+        if (*src == '+') { dst[i++] = ' '; src++; }
+        else if (*src == '%' && src[1] && src[2]) {
+            int hi = hexval((unsigned char)src[1]), lo = hexval((unsigned char)src[2]);
+            if (hi >= 0 && lo >= 0) { dst[i++] = (char)((hi << 4) | lo); src += 3; }
+            else dst[i++] = *src++;
+        } else {
+            dst[i++] = *src++;
+        }
+    }
+    dst[i] = 0;
 }
 
 static int qget(const char *q, const char *key, char *out, size_t outn) {
@@ -737,21 +1095,160 @@ static void handle_stream(SOCKET s, Worker *w, int view) {
 }
 
 static void handle_status(SOCKET s, Worker *w) {
-    char buf[1536], pj[160];
-    params_json(&w->p, pj, sizeof(pj));
+    char pj[160], name[96], last_ts[40];
     EnterCriticalSection(&w->cs);
+    params_json(&w->p, pj, sizeof(pj));
     Result R = w->res; float fps = w->fps;
+    int auto_save = w->auto_save, cooldown = w->cooldown, cap_count = w->cap_count, latched = w->cap_latched;
+    snprintf(name, sizeof(name), "%s", w->name);
+    snprintf(last_ts, sizeof(last_ts), "%s", w->last_cap_ts);
     LeaveCriticalSection(&w->cs);
-    int n = snprintf(buf, sizeof(buf), "{\"online\":%s,\"params\":%s,\"objects\":%d,\"roi_pct\":%.1f,",
-                     w->online ? "true" : "false", pj, R.n, R.roi_pct);
-    if (R.has_roi) n += snprintf(buf + n, sizeof(buf) - n, "\"thr\":%.1f,", R.thr);
-    else n += snprintf(buf + n, sizeof(buf) - n, "\"thr\":null,");
-    n += snprintf(buf + n, sizeof(buf) - n, "\"fps\":%.1f,\"boxes\":[", fps);
+
+    MemBuf m = {0};
+    mb_printf(&m, "{\"online\":%s,\"name\":", w->online ? "true" : "false");
+    mb_json_str(&m, name[0] ? name : w->ip);
+    mb_printf(&m, ",\"params\":%s,\"auto_save\":%d,\"cooldown\":%d,\"latched\":%d,\"capture_count\":%d,\"last_cap_ts\":",
+              pj, auto_save, cooldown, latched, cap_count);
+    mb_json_str(&m, last_ts);
+    mb_printf(&m, ",\"objects\":%d,\"roi_pct\":%.1f,", R.n, R.roi_pct);
+    if (R.has_roi) mb_printf(&m, "\"thr\":%.1f,", R.thr);
+    else mb_printf(&m, "\"thr\":null,");
+    mb_printf(&m, "\"fps\":%.1f,\"boxes\":[", fps);
     for (int k = 0; k < R.n; k++)
-        n += snprintf(buf + n, sizeof(buf) - n, "%s[%d,%d,%d,%d]", k ? "," : "",
-                      R.box[k].x, R.box[k].y, R.box[k].w, R.box[k].h);
-    snprintf(buf + n, sizeof(buf) - n, "]}");
-    send_text(s, 200, "application/json", buf);
+        mb_printf(&m, "%s[%d,%d,%d,%d]", k ? "," : "",
+                  R.box[k].x, R.box[k].y, R.box[k].w, R.box[k].h);
+    mb_printf(&m, "]}");
+    send_buf(s, 200, "application/json; charset=utf-8", m.d, m.n);
+    free(m.d);
+}
+
+static void handle_manual_capture(SOCKET s, Worker *w) {
+    uint8_t *copy = NULL; size_t len = 0;
+    Result R; char dev_name[96];
+    EnterCriticalSection(&w->cs);
+    len = w->outlen[V_RESULT];
+    if (len > 0) {
+        copy = malloc(len);
+        if (copy) memcpy(copy, w->out[V_RESULT], len);
+    }
+    R = w->res;
+    strncpy(dev_name, w->name, sizeof(dev_name) - 1); dev_name[sizeof(dev_name) - 1] = 0;
+    LeaveCriticalSection(&w->cs);
+
+    if (!copy || len == 0) {
+        free(copy);
+        send_text(s, 409, "application/json", "{\"error\":\"no frame available\"}");
+        return;
+    }
+    CapRec rec;
+    int ok = save_capture(w->ip, dev_name, copy, len, &R, 1, &rec);
+    free(copy);
+    if (!ok) {
+        send_text(s, 500, "application/json", "{\"error\":\"save failed\"}");
+        return;
+    }
+    EnterCriticalSection(&w->cs);
+    w->cap_count++;
+    strncpy(w->last_cap_ts, rec.ts, sizeof(w->last_cap_ts) - 1);
+    w->last_cap_ts[sizeof(w->last_cap_ts) - 1] = 0;
+    LeaveCriticalSection(&w->cs);
+
+    MemBuf m = {0};
+    cap_to_json(&m, &rec);
+    send_buf(s, 200, "application/json; charset=utf-8", m.d, m.n);
+    free(m.d);
+}
+
+static void handle_captures_list(SOCKET s, const char *query) {
+    char ip_filter[80] = "", lim_s[16] = "";
+    if (query) {
+        qget(query, "ip", ip_filter, sizeof(ip_filter));
+        qget(query, "limit", lim_s, sizeof(lim_s));
+    }
+    size_t limit = lim_s[0] ? (size_t)atoi(lim_s) : 500;
+    if (limit == 0) limit = 500;
+    if (limit > 2000) limit = 2000;
+
+    typedef struct { char ip[64]; char name[96]; int count; } DevStat;
+    DevStat *devs = NULL; size_t ndev = 0, devcap = 0;
+
+    MemBuf m = {0};
+    mb_printf(&m, "{\"items\":[");
+
+    EnterCriticalSection(&cap_cs);
+    size_t matched = 0, emitted = 0;
+    for (size_t idx = cap_cnt; idx > 0; idx--) {
+        const CapRec *r = &cap_recs[idx - 1];
+        size_t di = 0;
+        for (; di < ndev; di++) if (strcmp(devs[di].ip, r->ip) == 0) break;
+        if (di == ndev) {
+            if (ndev == devcap) {
+                devcap = devcap ? devcap * 2 : 16;
+                devs = realloc(devs, devcap * sizeof(DevStat));
+            }
+            memset(&devs[di], 0, sizeof(DevStat));
+            snprintf(devs[di].ip, sizeof(devs[di].ip), "%s", r->ip);
+            snprintf(devs[di].name, sizeof(devs[di].name), "%s", r->name[0] ? r->name : r->ip);
+            ndev++;
+        }
+        devs[di].count++;
+
+        if (ip_filter[0] && strcmp(r->ip, ip_filter) != 0) continue;
+        matched++;
+        if (emitted < limit) {
+            if (emitted > 0) wcb(&m, ",", 1);
+            cap_to_json(&m, r);
+            emitted++;
+        }
+    }
+    size_t total_all = cap_cnt;
+    LeaveCriticalSection(&cap_cs);
+
+    /* อัปเดตชื่อเครื่องล่าสุดจาก worker ที่ทำงานอยู่ */
+    EnterCriticalSection(&wtab);
+    for (size_t di = 0; di < ndev; di++) {
+        for (int i = 0; i < MAXWORKERS; i++) {
+            if (workers[i] && strcmp(workers[i]->ip, devs[di].ip) == 0 && workers[i]->name[0]) {
+                snprintf(devs[di].name, sizeof(devs[di].name), "%s", workers[i]->name);
+            }
+        }
+    }
+    LeaveCriticalSection(&wtab);
+
+    mb_printf(&m, "],\"total\":%u,\"total_all\":%u,\"devices\":[", (unsigned)matched, (unsigned)total_all);
+    for (size_t di = 0; di < ndev; di++) {
+        if (di > 0) wcb(&m, ",", 1);
+        mb_printf(&m, "{\"ip\":"); mb_json_str(&m, devs[di].ip);
+        mb_printf(&m, ",\"name\":"); mb_json_str(&m, devs[di].name);
+        mb_printf(&m, ",\"count\":%d}", devs[di].count);
+    }
+    mb_printf(&m, "]}");
+    free(devs);
+
+    send_buf(s, 200, "application/json; charset=utf-8", m.d, m.n);
+    free(m.d);
+}
+
+static void handle_capture_file(SOCKET s, const char *name) {
+    if (!name || !name[0] || strstr(name, "..") || strchr(name, '/') || strchr(name, '\\')) {
+        send_text(s, 403, "text/plain", "forbidden");
+        return;
+    }
+    char fp[1300];
+    snprintf(fp, sizeof(fp), "%s/%s", CAPTURES_DIR, name);
+    FILE *f = fopen(fp, "rb");
+    if (!f) { send_text(s, 404, "text/plain", "Not found"); return; }
+    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+    char *data = malloc(sz > 0 ? (size_t)sz : 1);
+    size_t rd = fread(data, 1, (size_t)sz, f);
+    fclose(f);
+    char h[256];
+    int hl = snprintf(h, sizeof(h),
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n",
+        (unsigned)rd);
+    send_all(s, h, hl);
+    send_all(s, data, rd);
+    free(data);
 }
 
 static const char *ctype_of(const char *path) {
@@ -760,12 +1257,14 @@ static const char *ctype_of(const char *path) {
     if (!strcmp(e, ".html")) return "text/html; charset=utf-8";
     if (!strcmp(e, ".css")) return "text/css";
     if (!strcmp(e, ".js")) return "text/javascript";
+    if (!strcmp(e, ".jpg") || !strcmp(e, ".jpeg")) return "image/jpeg";
+    if (!strcmp(e, ".png")) return "image/png";
     return "application/octet-stream";
 }
 
 static void handle_static(SOCKET s, const char *path) {
     if (strstr(path, "..")) { send_text(s, 403, "text/plain", "forbidden"); return; }
-    char fp[600];
+    char fp[1400];
     snprintf(fp, sizeof(fp), "%s%s", PUBLIC_DIR, strcmp(path, "/") == 0 ? "/index.html" : path);
     FILE *f = fopen(fp, "rb");
     if (!f) { send_text(s, 404, "text/plain", "Not found"); return; }
@@ -796,9 +1295,11 @@ static unsigned __stdcall conn_thread(void *arg) {
 
     char *query = strchr(target, '?');
     if (query) { *query++ = 0; }
-    char ip[80] = "", tmp[24];
+    char ip[80] = "", tmp[320];
 
-    if (!strcmp(target, "/stream") || !strcmp(target, "/api/status") || !strcmp(target, "/api/set")) {
+    if (!strcmp(target, "/stream") || !strcmp(target, "/api/status") ||
+        !strcmp(target, "/api/set") || !strcmp(target, "/api/capture") ||
+        !strcmp(target, "/api/rearm")) {
         if (!query || !qget(query, "ip", ip, sizeof(ip)) || !valid_ip(ip)) {
             send_text(s, 400, "application/json", "{\"error\":\"bad ip\"}");
             closesocket(s); return 0;
@@ -806,19 +1307,42 @@ static unsigned __stdcall conn_thread(void *arg) {
         Worker *w = get_worker(ip);
         if (!w) { send_text(s, 503, "application/json", "{\"error\":\"too many cameras\"}"); closesocket(s); return 0; }
 
-        if (!strcmp(target, "/api/set")) {
+        if (!strcmp(target, "/api/rearm")) {
             EnterCriticalSection(&w->cs);
-            if (qget(query, "flat", tmp, sizeof(tmp)))   w->p.flat = atoi(tmp);
-            if (qget(query, "tol", tmp, sizeof(tmp)))    w->p.tol = atoi(tmp);
-            if (qget(query, "margin", tmp, sizeof(tmp))) w->p.margin = atoi(tmp);
-            if (qget(query, "thr", tmp, sizeof(tmp)))    w->p.thr = atoi(tmp);
-            if (qget(query, "area", tmp, sizeof(tmp)))   w->p.area = atoi(tmp);
-            if (qget(query, "hull", tmp, sizeof(tmp)))   w->p.hull = atoi(tmp) ? 1 : 0;
-            char pj[160]; params_json(&w->p, pj, sizeof(pj));
+            w->cap_latched = 0;
+            w->clear_since_ms = 0;
             LeaveCriticalSection(&w->cs);
-            send_text(s, 200, "application/json", pj);
+            send_text(s, 200, "application/json", "{\"ok\":true,\"latched\":0}");
+        } else if (!strcmp(target, "/api/set")) {
+            EnterCriticalSection(&w->cs);
+            if (qget(query, "flat", tmp, sizeof(tmp)))      w->p.flat = atoi(tmp);
+            if (qget(query, "tol", tmp, sizeof(tmp)))       w->p.tol = atoi(tmp);
+            if (qget(query, "margin", tmp, sizeof(tmp)))    w->p.margin = atoi(tmp);
+            if (qget(query, "thr", tmp, sizeof(tmp)))       w->p.thr = atoi(tmp);
+            if (qget(query, "area", tmp, sizeof(tmp)))      w->p.area = atoi(tmp);
+            if (qget(query, "hull", tmp, sizeof(tmp)))      w->p.hull = atoi(tmp) ? 1 : 0;
+            if (qget(query, "auto_save", tmp, sizeof(tmp))) w->auto_save = atoi(tmp) ? 1 : 0;
+            if (qget(query, "cooldown", tmp, sizeof(tmp))) {
+                int cd = atoi(tmp);
+                if (cd < 1) cd = 1;
+                if (cd > 300) cd = 300;
+                w->cooldown = cd;
+            }
+            if (qget(query, "name", tmp, sizeof(tmp))) {
+                url_decode(tmp, w->name, sizeof(w->name));
+            }
+            MemBuf m = {0};
+            mb_printf(&m, "{\"flat\":%d,\"tol\":%d,\"margin\":%d,\"thr\":%d,\"area\":%d,\"hull\":%d,\"auto_save\":%d,\"cooldown\":%d,\"name\":",
+                      w->p.flat, w->p.tol, w->p.margin, w->p.thr, w->p.area, w->p.hull, w->auto_save, w->cooldown);
+            mb_json_str(&m, w->name[0] ? w->name : w->ip);
+            wcb(&m, "}", 1);
+            LeaveCriticalSection(&w->cs);
+            send_buf(s, 200, "application/json; charset=utf-8", m.d, m.n);
+            free(m.d);
         } else if (!strcmp(target, "/api/status")) {
             handle_status(s, w);
+        } else if (!strcmp(target, "/api/capture")) {
+            handle_manual_capture(s, w);
         } else {
             int view = V_RESULT;
             char vn[16];
@@ -826,6 +1350,36 @@ static unsigned __stdcall conn_thread(void *arg) {
                 for (int v = 0; v < V_COUNT; v++) if (!strcmp(vn, VIEW_NAMES[v])) view = v;
             handle_stream(s, w, view);
         }
+    } else if (!strcmp(target, "/api/captures")) {
+        handle_captures_list(s, query);
+    } else if (!strcmp(target, "/api/capture_delete")) {
+        char id[96] = "", ipf[80] = "", all_s[8] = "";
+        if (query) {
+            qget(query, "id", id, sizeof(id));
+            qget(query, "ip", ipf, sizeof(ipf));
+            qget(query, "all", all_s, sizeof(all_s));
+        }
+        size_t rem = 0;
+        int del = delete_captures(id, ipf, atoi(all_s) ? 1 : 0, &rem);
+        /* รีเฟรช count บน worker ที่เปิดอยู่ */
+        EnterCriticalSection(&wtab);
+        for (int i = 0; i < MAXWORKERS; i++) {
+            if (workers[i]) {
+                char lts[32];
+                int cnt = captures_count_for_ip(workers[i]->ip, lts, sizeof(lts));
+                EnterCriticalSection(&workers[i]->cs);
+                workers[i]->cap_count = cnt;
+                strncpy(workers[i]->last_cap_ts, lts, sizeof(workers[i]->last_cap_ts) - 1);
+                workers[i]->last_cap_ts[sizeof(workers[i]->last_cap_ts) - 1] = 0;
+                LeaveCriticalSection(&workers[i]->cs);
+            }
+        }
+        LeaveCriticalSection(&wtab);
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"deleted\":%d,\"remaining\":%u}", del, (unsigned)rem);
+        send_text(s, 200, "application/json", resp);
+    } else if (strncmp(target, "/captures/", 10) == 0) {
+        handle_capture_file(s, target + 10);
     } else {
         handle_static(s, target);
     }
@@ -842,6 +1396,7 @@ int main(int argc, char **argv) {
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { fprintf(stderr, "WSAStartup failed\n"); return 1; }
     InitializeCriticalSection(&wtab);
+    captures_init();
 
     SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
     int yes = 1;
@@ -855,7 +1410,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bind/listen port %d ไม่ได้\n", port);
         return 1;
     }
-    printf("ESP32-CAM Detection Server (C) เปิดแล้ว: http://localhost:%d  (public=%s)\n", port, PUBLIC_DIR);
+    printf("ESP32-CAM Detection Server (C) เปิดแล้ว: http://localhost:%d  (public=%s, captures=%u)\n",
+           port, PUBLIC_DIR, (unsigned)cap_cnt);
     fflush(stdout);
     for (;;) {
         SOCKET c = accept(ls, NULL, NULL);

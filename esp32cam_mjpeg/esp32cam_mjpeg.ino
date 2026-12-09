@@ -5,11 +5,11 @@
 #include <lwip/sockets.h>
 
 const char* ssid = "realme 15T f6sd";
-const char* password = "111111111";
+const char* password = "1111111111";
 
 // ---- ปรับตรงนี้ถ้าอยากเปลี่ยนความลื่น/ความคมชัด ----
 #define FRAME_SIZE   FRAMESIZE_QVGA   // QVGA 320x240 ลื่นสุด | CIF 400x296 | VGA 640x480 คมแต่หน่วง
-#define JPEG_QUALITY 15               // เลขมาก = ไฟล์เล็ก = ลื่น (10-30)
+#define JPEG_QUALITY 13               // เลขมาก = ไฟล์เล็ก = ลื่น (10-30)
 
 #define PWDN_GPIO_NUM     32
 #define RESET_GPIO_NUM    -1
