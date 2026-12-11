@@ -1,0 +1,2 @@
+{"ip":"10.247.142.182","name":"10.247.142.182","flat":8,"tol":100,"margin":0,"thr":0,"area":100,"hull":1,"gap":6,"min_roi_pct":20,"motion_thr":8,"confirm_frames":3,"chroma":50,"auto_save":1,"cooldown":5,"keep_alive":1,"save_raw":1,"roi_box":[159,124,793,923],"ign":[]}
+{"ip":"10.247.142.183","name":"10.247.142.183","flat":8,"tol":100,"margin":0,"thr":0,"area":100,"hull":1,"gap":6,"min_roi_pct":20,"motion_thr":8,"confirm_frames":3,"chroma":50,"auto_save":1,"cooldown":5,"keep_alive":1,"save_raw":1,"roi_box":[0,0,0,0],"ign":[]}

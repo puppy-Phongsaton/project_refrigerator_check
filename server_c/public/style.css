@@ -238,3 +238,38 @@ button:disabled{opacity:.45;cursor:not-allowed}
 .toast.ok{border-left-color:var(--acc)}
 .toast.warn{border-left-color:var(--err);background:#fff7f7}
 @keyframes slideUp{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+
+/* Production Line UI additions */
+.sound-btn{display:inline-flex;align-items:center;gap:6px;padding:6px 12px;border-radius:99px;background:rgba(255,255,255,.16);border:1px solid rgba(255,255,255,.32);color:#fff;font-size:12px;font-weight:700}
+.sound-btn.on{background:#10b981;border-color:#34d399;color:#fff}
+.sound-btn.muted{background:rgba(15,23,42,.35);border-color:rgba(255,255,255,.22);color:#cbd5e1}
+
+.line-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 16px;font-weight:800;font-size:16px;letter-spacing:.2px;border-bottom:1px solid var(--line);transition:background .18s,color .18s}
+.line-banner.s-idle{background:#f1f5f9;color:#475569}
+.line-banner.s-moving{background:#fef3c7;color:#92400e}
+.line-banner.s-settling{background:#dbeafe;color:#1e40af}
+.line-banner.s-ok{background:#16a34a;color:#fff}
+.line-banner.s-ng{background:#dc2626;color:#fff;animation:ngFlash .9s infinite}
+@keyframes ngFlash{0%,100%{background:#dc2626}50%{background:#b91c1c}}
+.line-banner .lb-sub{font-size:12px;font-weight:600;opacity:.92}
+.line-banner .lb-ack{padding:6px 12px;border-radius:8px;background:#fff;color:#dc2626;font-size:12px;font-weight:800;display:none}
+.line-banner.s-ng .lb-ack{display:inline-flex;align-items:center;gap:5px}
+
+.zone-canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:5}
+.zone-canvas.drawing{pointer-events:auto;cursor:crosshair}
+.draw-hint{position:absolute;top:10px;left:50%;transform:translateX(-50%);z-index:6;padding:6px 12px;border-radius:99px;background:rgba(15,23,42,.86);color:#fff;font-size:12px;font-weight:600;display:none;pointer-events:none;white-space:nowrap}
+.draw-hint.show{display:block}
+
+.zone-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:9px 14px;background:#f8fafc;border-top:1px solid var(--line)}
+.zone-tools{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.zone-tools button{padding:6px 10px;font-size:12px;border-radius:8px}
+.btn-draw-roi.active{background:#ca8a04;color:#fff;border-color:#ca8a04}
+.btn-draw-ign.active{background:#ea580c;color:#fff;border-color:#ea580c}
+
+.line-counts{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:12px;font-weight:700}
+.cnt-chip{padding:4px 9px;border-radius:8px;border:1px solid var(--line);background:#fff}
+.cnt-chip.ok{color:#15803d;background:var(--ok-bg);border-color:#b7e8d4}
+.cnt-chip.ng{color:var(--err);background:var(--err-bg);border-color:#f6c7c7}
+.cnt-chip.yld{color:var(--navy);background:var(--acc-soft);border-color:#d3e1fd}
+.modal-img-toggle{position:absolute;top:12px;right:12px;z-index:4;padding:6px 12px;border-radius:99px;background:rgba(15,23,42,.82);color:#fff;font-size:12px;border:1px solid rgba(255,255,255,.25)}
+.modal-img-toggle:hover{background:var(--acc)}

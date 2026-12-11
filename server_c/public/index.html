@@ -26,6 +26,7 @@
   </nav>
 
   <div class="header-stats">
+    <button class="sound-btn on" id="btn-sound" title="เปิด/ปิดเสียงเตือนเมื่อพบสิ่งแปลกปลอม">🔊 เสียงเตือน: เปิด</button>
     <span class="pill">ออนไลน์ <b id="hdr-online">0/0</b></span>
     <span class="pill alert-pill" id="hdr-alert">⚠ พบวัตถุ <b id="hdr-obj">0</b> จุด</span>
   </div>
@@ -136,6 +137,7 @@
     <div class="modal-img-wrap">
       <button class="nav-arrow prev" id="m-prev" title="ภาพก่อนหน้า (←)">‹</button>
       <img id="m-img" alt="">
+      <button class="modal-img-toggle" id="m-raw-toggle" style="display:none">👁 ดูภาพดิบ</button>
       <button class="nav-arrow next" id="m-next" title="ภาพถัดไป (→)">›</button>
     </div>
     <div class="modal-side">
@@ -176,15 +178,30 @@
 
 <script>
 const KEY = 'esp32cam_devices';
-const GRID_KEY = 'esp32cam_grid_cols';
+const SOUND_KEY = 'esp32cam_sound';
 const SL = [
   ['flat', 'ความเรียบของพื้น', 1, 40],
   ['tol', 'ช่วงสีพื้นเดียวกัน ±', 2, 100],
   ['margin', 'ตัดขอบ ROI (px)', 0, 80],
   ['thr', 'Threshold (0=Auto)', 0, 255],
-  ['area', 'พื้นที่ขั้นต่ำ (px)', 0, 5000]
+  ['area', 'พื้นที่ขั้นต่ำ (px)', 0, 5000],
+  ['gap', 'เชื่อมวัตถุมีลวดลาย (px)', 0, 30]
+];
+const SL_LINE = [
+  ['min_roi_pct', 'พื้นที่หลังคาขั้นต่ำ (%)', 0, 90],
+  ['motion_thr', 'เกณฑ์ความนิ่ง (0=ปิด)', 0, 40],
+  ['confirm_frames', 'ยืนยันต่อเนื่อง (เฟรม)', 1, 15],
+  ['chroma', 'ตรวจจับจากสี (Chroma)', 0, 100],
+  ['cooldown', 'หน่วงถ่ายซ้ำ (วินาที)', 1, 60]
 ];
 const VIEW_LABEL = { result: 'ผลลัพธ์', overlay: 'พื้นที่ตรวจ (ROI)', mask: 'ส่วนที่ต่าง (Mask)', gray: 'Gray' };
+const LINE_META = [
+  { cls: 's-idle', text: '⏳ รอตู้เย็นเข้าจุดตรวจ' },
+  { cls: 's-moving', text: '🔄 ตู้เย็นกำลังเคลื่อนที่...' },
+  { cls: 's-settling', text: '🔍 กำลังตรวจสอบ...' },
+  { cls: 's-ok', text: '✅ PASS / OK — ไม่พบสิ่งแปลกปลอม' },
+  { cls: 's-ng', text: '🚨 NG! พบสิ่งแปลกปลอมด้านบนตู้เย็น' }
+];
 
 const devices = new Map();
 let activeTab = 'live';
@@ -221,12 +238,71 @@ function persistDevices() {
   localStorage.setItem(KEY, JSON.stringify(list));
 }
 
+// ----- เสียงเตือนโรงงาน (WebAudio API) -----
+let soundOn = localStorage.getItem(SOUND_KEY) !== '0';
+let audioCtx = null;
+function ensureAudio() {
+  if (!audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (Ctx) audioCtx = new Ctx();
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+function playTone(freq, dur, delay = 0, type = 'square', vol = 0.14) {
+  const ctx = ensureAudio();
+  if (!ctx || ctx.state !== 'running') return;
+  const now = ctx.currentTime + delay;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, now);
+  gain.gain.setValueAtTime(vol, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + dur);
+}
+function playNgAlarm() {
+  if (!soundOn) return;
+  playTone(920, 0.16, 0.00, 'square', 0.15);
+  playTone(680, 0.16, 0.19, 'square', 0.15);
+  playTone(920, 0.20, 0.38, 'square', 0.15);
+}
+function updateSoundBtn() {
+  const b = $('btn-sound');
+  b.classList.toggle('on', soundOn);
+  b.classList.toggle('muted', !soundOn);
+  b.textContent = soundOn ? '🔊 เสียงเตือน: เปิด' : '🔇 เสียงเตือน: ปิด';
+}
+updateSoundBtn();
+$('btn-sound').onclick = () => {
+  soundOn = !soundOn;
+  localStorage.setItem(SOUND_KEY, soundOn ? '1' : '0');
+  updateSoundBtn();
+  if (soundOn) {
+    ensureAudio();
+    playTone(880, 0.1, 0, 'sine', 0.1);
+    toast('เปิดเสียงเตือน NG แล้ว');
+  }
+};
+document.addEventListener('pointerdown', () => { if (soundOn) ensureAudio(); }, { once: true });
+
+setInterval(() => {
+  if (!soundOn) return;
+  const anyNg = [...devices.values()].some(d => d.online && d.lineState === 4 && !d.alarmAcked);
+  if (anyNg) playNgAlarm();
+}, 2500);
+
 function updateHeaderStats() {
   let online = 0, totalObj = 0;
   for (const d of devices.values()) {
     if (d.online) {
       online++;
-      totalObj += d.objects || 0;
+      if (d.lineState === 4 || (d.lineState === undefined && d.objects > 0)) {
+        totalObj += d.objects || 0;
+      }
     }
   }
   $('tab-live-cnt').textContent = devices.size;
@@ -259,7 +335,7 @@ function selectDevice(ip) {
   if (cur && (cur.latched || cur.objects > 0)) cur.viewedLatched = true;
 }
 $('hdr-alert').onclick = () => {
-  const hit = [...devices.values()].find(d => d.online && d.objects > 0);
+  const hit = [...devices.values()].find(d => d.online && (d.lineState === 4 || d.objects > 0));
   if (hit) { switchTab('live'); selectDevice(hit.ip); }
 };
 
@@ -283,10 +359,10 @@ function syncDeviceNameToServer(ip, name) {
   return fetch(`/api/set?ip=${encodeURIComponent(ip)}&name=${encodeURIComponent(name || ip)}`);
 }
 
-function addDevice(rawIp, rawName = '') {
+function addDevice(rawIp, rawName = '', serverCfg = null) {
   const ip = cleanIp(rawIp);
   if (!ip || devices.has(ip)) return;
-  const name = (rawName || '').trim() || ip;
+  const name = (rawName || (serverCfg && serverCfg.name) || '').trim() || ip;
 
   const card = document.createElement('div');
   card.className = 'card';
@@ -304,11 +380,35 @@ function addDevice(rawIp, rawName = '') {
         <span class="det-pill good">—</span>
       </div>
     </div>
+    <div class="line-banner s-idle">
+      <div>
+        <div class="lb-txt">⏳ รอตู้เย็นเข้าจุดตรวจ</div>
+        <div class="lb-sub">รอเชื่อมต่อกล้อง...</div>
+      </div>
+      <button class="lb-ack" title="รับทราบและหยุดเสียงเตือนสำหรับรอบนี้">✓ รับทราบ / เงียบเสียง</button>
+    </div>
     <div class="view">
       <img alt="">
+      <canvas class="zone-canvas"></canvas>
+      <div class="draw-hint"></div>
       <div class="view-chip">ผลลัพธ์</div>
       <div class="flash"></div>
       <div class="overlay"><div class="spin"></div><span>กำลังเชื่อมต่อกล้อง ${esc(ip)}</span></div>
+    </div>
+    <div class="zone-bar">
+      <div class="zone-tools">
+        <button class="btn-ghost btn-draw-roi" title="ลากกรอบสีเหลืองครอบเฉพาะพื้นที่บนตู้เย็น">🟩 วาดกรอบตรวจ</button>
+        <button class="btn-ghost btn-clr-roi" title="ล้างกรอบตรวจ (กลับไปตรวจทั้งภาพ)">🧹 ล้างกรอบตรวจ</button>
+        <button class="btn-ghost btn-draw-ign" title="ลากกรอบสีส้มบังจุดที่ไม่ต้องตรวจ เช่น ฝาบานพับ/สติกเกอร์">🟥 เพิ่มโซนยกเว้น</button>
+        <button class="btn-ghost btn-pop-ign" title="ลบโซนยกเว้นอันล่าสุดออก">↩ ลบยกเว้นล่าสุด</button>
+        <button class="btn-ghost btn-clr-ign" title="ลบโซนยกเว้นทั้งหมด">🗑 ล้างโซนยกเว้น</button>
+      </div>
+      <div class="line-counts">
+        <span class="cnt-chip ok">OK: <b class="cnt-ok">0</b></span>
+        <span class="cnt-chip ng">NG: <b class="cnt-ng">0</b></span>
+        <span class="cnt-chip yld">Yield: <b class="cnt-yld">-</b></span>
+        <button class="btn-ghost btn-rst-cnt" style="padding:4px 8px;font-size:11px" title="รีเซ็ตตัวนับ OK/NG">รีเซ็ตยอด</button>
+      </div>
     </div>
     <div class="card-foot">
       <div class="tele">
@@ -323,19 +423,38 @@ function addDevice(rawIp, rawName = '') {
           <option value="gray">Gray</option>
         </select>
         <button class="btn-ok snap" title="บันทึกภาพตอนนี้">📸 บันทึก</button>
-        <button class="btn-ghost cfg" title="ตั้งค่าการตรวจจับและการบันทึก">⚙</button>
+        <button class="btn-ghost cfg" title="ตั้งค่าการตรวจจับและไลน์ผลิต">⚙ ตั้งค่า</button>
         <button class="btn-ghost full" title="เต็มจอ">⛶</button>
         <button class="btn-danger del" title="ลบกล้อง">ลบ</button>
       </div>
     </div>
     <div class="panel">
       <div class="panel-sec">
-        <div class="panel-title">การบันทึกภาพอัตโนมัติ</div>
-        <div class="row"><span>บันทึกอัตโนมัติเมื่อพบวัตถุ</span><input type="checkbox" data-k="auto_save" style="width:auto;justify-self:start"><b></b></div>
-        <div style="font-size:11px;color:var(--mute);margin-top:4px">บันทึก 1 ภาพต่อครั้ง จนกว่าจะไม่พบวัตถุ หรือเข้าดูแล้วออก</div>
+        <div class="panel-title">คุณภาพภาพกล้อง ESP32-CAM (ต้องแฟลชเฟิร์มแวร์ล่าสุด)</div>
+        <div class="row">
+          <span>ความละเอียดกล้อง</span>
+          <select class="sel cam-size" style="padding:5px 8px;font-size:12px">
+            <option value="svga">SVGA 800×600 (คมชัดสูง)</option>
+            <option value="vga">VGA 640×480 (สมดุล)</option>
+            <option value="qvga">QVGA 320×240 (เร็ว)</option>
+          </select>
+          <b></b>
+        </div>
+        <div class="row"><span>ความบีบอัด JPEG (น้อย=ชัด)</span><input type="range" class="cam-qual" min="6" max="30" value="10"><b>10</b></div>
+        <div class="row"><span>ความคมชัด (Sharpness)</span><input type="range" class="cam-sharp" min="-2" max="2" value="2"><b>2</b></div>
+        <div class="row"><span>เปิดไฟแฟลช LED บนบอร์ด</span><input type="checkbox" class="cam-led" style="width:auto;justify-self:start"><b></b></div>
+        <div class="row"><span>กลับภาพบน-ล่าง (V-Flip)</span><input type="checkbox" class="cam-vflip" style="width:auto;justify-self:start"><b></b></div>
+        <div class="row"><span>กลับภาพซ้าย-ขวา (H-Mirror)</span><input type="checkbox" class="cam-hmirror" style="width:auto;justify-self:start"><b></b></div>
       </div>
       <div class="panel-sec">
-        <div class="panel-title">พารามิเตอร์ตรวจจับ</div>
+        <div class="panel-title">โหมดไลน์ผลิต &amp; การบันทึก (บันทึกค่าอัตโนมัติลงเซิร์ฟเวอร์)</div>
+        ${SL_LINE.map(s => `<div class="row"><span>${s[1]}</span><input type="range" data-k="${s[0]}" min="${s[2]}" max="${s[3]}"><b></b></div>`).join('')}
+        <div class="row"><span>บันทึกอัตโนมัติเมื่อพบ NG</span><input type="checkbox" data-k="auto_save" style="width:auto;justify-self:start"><b></b></div>
+        <div class="row"><span>บันทึกภาพดิบคู่กับภาพตีกรอบ</span><input type="checkbox" data-k="save_raw" style="width:auto;justify-self:start"><b></b></div>
+        <div class="row"><span>ทำงานเบื้องหลังตลอด (Keep Alive)</span><input type="checkbox" data-k="keep_alive" style="width:auto;justify-self:start"><b></b></div>
+      </div>
+      <div class="panel-sec">
+        <div class="panel-title">พารามิเตอร์ตรวจจับพื้นผิว</div>
         ${SL.map(s => `<div class="row"><span>${s[1]}</span><input type="range" data-k="${s[0]}" min="${s[2]}" max="${s[3]}"><b></b></div>`).join('')}
         <div class="row"><span>Convex Hull (ถมขอบ ROI)</span><input type="checkbox" data-k="hull" style="width:auto;justify-self:start"><b></b></div>
       </div>
@@ -359,17 +478,209 @@ function addDevice(rawIp, rawName = '') {
   const diDot = item.querySelector('.di-dot'), diName = item.querySelector('.di-name'), diCap = item.querySelector('.di-cap'), diObj = item.querySelector('.di-obj');
 
   const q = s => card.querySelector(s);
-  const img = q('.view img'), stEl = q('.st'), stPill = q('.st-pill'), ov = q('.overlay');
+  const img = q('.view img'), canvas = q('.zone-canvas'), drawHint = q('.draw-hint');
+  const stEl = q('.st'), stPill = q('.st-pill'), ov = q('.overlay');
   const detPill = q('.det-pill'), sub = q('.sub'), vw = q('.vw'), vchip = q('.view-chip');
   const capCntEl = q('.cap-cnt'), nameEl = q('.dev-name'), flashEl = q('.flash');
+  const banner = q('.line-banner'), lbTxt = q('.lb-txt'), lbSub = q('.lb-sub'), lbAck = q('.lb-ack');
+  const cntOk = q('.cnt-ok'), cntNg = q('.cnt-ng'), cntYld = q('.cnt-yld');
+  const btnDrawRoi = q('.btn-draw-roi'), btnDrawIgn = q('.btn-draw-ign');
 
-  const d = { ip, name, closed: false, active: false, online: false, objects: 0, latched: false, viewedLatched: false, lastCapCount: null, timers: [] };
+  const d = {
+    ip, name, closed: false, active: false, online: false,
+    objects: 0, lineState: 0, alarmAcked: false, latched: false, viewedLatched: false,
+    lastCapCount: null, timers: [],
+    roiBox: (serverCfg && serverCfg.roi_box) ? serverCfg.roi_box : [0, 0, 0, 0],
+    ignBoxes: (serverCfg && serverCfg.ign) ? serverCfg.ign : [],
+    drawMode: null, dragStart: null, dragCur: null,
+    settingsLoaded: false, draggingSlider: false
+  };
   devices.set(ip, d);
   persistDevices();
   updateHeaderStats();
 
-  const applyLights = () => {
-    const alert = d.online && d.objects > 0;
+  // ----- Canvas ROI / Ignore Drawing -----
+  function getImgRect() {
+    const cw = canvas.clientWidth || 1, ch = canvas.clientHeight || 1;
+    const nw = img.naturalWidth || 4, nh = img.naturalHeight || 3;
+    const scale = Math.min(cw / nw, ch / nh);
+    const w = nw * scale, h = nh * scale;
+    return { x: (cw - w) / 2, y: (ch - h) / 2, w, h, cw, ch };
+  }
+  function drawZonesCanvas() {
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (!cw || !ch) return;
+    if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, cw, ch);
+    const r = getImgRect();
+    const toPx = b => [r.x + (b[0] / 1000) * r.w, r.y + (b[1] / 1000) * r.h, ((b[2] - b[0]) / 1000) * r.w, ((b[3] - b[1]) / 1000) * r.h];
+
+    if (d.roiBox && d.roiBox[2] > d.roiBox[0] && d.roiBox[3] > d.roiBox[1]) {
+      const [x, y, w, h] = toPx(d.roiBox);
+      ctx.save();
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 5]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = 'rgba(250,204,21,0.92)';
+      ctx.font = 'bold 11px Segoe UI';
+      ctx.fillText('ROI ตรวจจับ', x + 4, Math.max(12, y - 4));
+      ctx.restore();
+    }
+    for (let i = 0; i < (d.ignBoxes || []).length; i++) {
+      const [x, y, w, h] = toPx(d.ignBoxes[i]);
+      ctx.save();
+      ctx.fillStyle = 'rgba(249,115,22,0.25)';
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = '#f97316';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 4]);
+      ctx.strokeRect(x, y, w, h);
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 11px Segoe UI';
+      ctx.fillText(`ยกเว้น #${i + 1}`, x + 4, y + 14);
+      ctx.restore();
+    }
+    if (d.dragStart && d.dragCur) {
+      const x = Math.min(d.dragStart.x, d.dragCur.x), y = Math.min(d.dragStart.y, d.dragCur.y);
+      const w = Math.abs(d.dragCur.x - d.dragStart.x), h = Math.abs(d.dragCur.y - d.dragStart.y);
+      ctx.save();
+      ctx.strokeStyle = d.drawMode === 'roi' ? '#fde047' : '#fb923c';
+      ctx.fillStyle = d.drawMode === 'roi' ? 'rgba(250,204,21,0.16)' : 'rgba(249,115,22,0.28)';
+      ctx.lineWidth = 2;
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      ctx.restore();
+    }
+  }
+  function setDrawMode(mode) {
+    d.drawMode = (d.drawMode === mode) ? null : mode;
+    canvas.classList.toggle('drawing', !!d.drawMode);
+    btnDrawRoi.classList.toggle('active', d.drawMode === 'roi');
+    btnDrawIgn.classList.toggle('active', d.drawMode === 'ign');
+    if (d.drawMode === 'roi') {
+      drawHint.textContent = 'ลากเมาส์ครอบพื้นที่บนตู้เย็นที่ต้องการตรวจ (กดปุ่มเดิมเพื่อยกเลิก)';
+      drawHint.classList.add('show');
+    } else if (d.drawMode === 'ign') {
+      drawHint.textContent = 'ลากเมาส์ครอบจุดที่ต้องยกเว้น เช่น ฝาบานพับ/สติกเกอร์';
+      drawHint.classList.add('show');
+    } else {
+      drawHint.classList.remove('show');
+    }
+  }
+  function clientToNorm(ev) {
+    const rect = canvas.getBoundingClientRect();
+    const cx = ev.clientX - rect.left, cy = ev.clientY - rect.top;
+    const ir = getImgRect();
+    const nx = Math.round(Math.max(0, Math.min(1000, ((cx - ir.x) / ir.w) * 1000)));
+    const ny = Math.round(Math.max(0, Math.min(1000, ((cy - ir.y) / ir.h) * 1000)));
+    return { cx, cy, nx, ny };
+  }
+  canvas.addEventListener('pointerdown', ev => {
+    if (!d.drawMode) return;
+    canvas.setPointerCapture(ev.pointerId);
+    const p = clientToNorm(ev);
+    d.dragStart = { x: p.cx, y: p.cy, nx: p.nx, ny: p.ny };
+    d.dragCur = { x: p.cx, y: p.cy, nx: p.nx, ny: p.ny };
+    drawZonesCanvas();
+  });
+  canvas.addEventListener('pointermove', ev => {
+    if (!d.dragStart) return;
+    const p = clientToNorm(ev);
+    d.dragCur = { x: p.cx, y: p.cy, nx: p.nx, ny: p.ny };
+    drawZonesCanvas();
+  });
+  canvas.addEventListener('pointerup', async () => {
+    if (!d.dragStart || !d.dragCur) return;
+    const x0 = Math.min(d.dragStart.nx, d.dragCur.nx), x1 = Math.max(d.dragStart.nx, d.dragCur.nx);
+    const y0 = Math.min(d.dragStart.ny, d.dragCur.ny), y1 = Math.max(d.dragStart.ny, d.dragCur.ny);
+    const mode = d.drawMode;
+    d.dragStart = null; d.dragCur = null;
+    if (x1 - x0 < 15 || y1 - y0 < 15) { drawZonesCanvas(); return; }
+    if (mode === 'roi') {
+      d.roiBox = [x0, y0, x1, y1];
+      await fetch(`/api/set?ip=${encodeURIComponent(ip)}&roi_box=${x0},${y0},${x1},${y1}`);
+      toast('บันทึกกรอบตรวจจับ (ROI) แล้ว');
+    } else if (mode === 'ign') {
+      if ((d.ignBoxes || []).length >= 8) { toast('เพิ่มโซนยกเว้นได้สูงสุด 8 จุด', 'warn'); }
+      else {
+        d.ignBoxes = [...(d.ignBoxes || []), [x0, y0, x1, y1]];
+        const qStr = d.ignBoxes.map(b => b.join(',')).join(';');
+        await fetch(`/api/set?ip=${encodeURIComponent(ip)}&ign=${encodeURIComponent(qStr)}`);
+        toast(`เพิ่มโซนยกเว้น #${d.ignBoxes.length} แล้ว`);
+      }
+    }
+    setDrawMode(null);
+    drawZonesCanvas();
+  });
+  new ResizeObserver(drawZonesCanvas).observe(q('.view'));
+
+  btnDrawRoi.onclick = () => setDrawMode('roi');
+  btnDrawIgn.onclick = () => setDrawMode('ign');
+  q('.btn-pop-ign').onclick = async () => {
+    if (!d.ignBoxes || !d.ignBoxes.length) { toast('ยังไม่มีโซนยกเว้น', 'warn'); return; }
+    d.ignBoxes = d.ignBoxes.slice(0, -1);
+    const qStr = d.ignBoxes.length ? d.ignBoxes.map(b => b.join(',')).join(';') : 'clear';
+    await fetch(`/api/set?ip=${encodeURIComponent(ip)}&ign=${encodeURIComponent(qStr)}`);
+    drawZonesCanvas();
+    toast(`ลบโซนยกเว้นล่าสุดแล้ว (เหลือ ${d.ignBoxes.length} จุด)`);
+  };
+  q('.btn-clr-ign').onclick = async () => {
+    d.ignBoxes = [];
+    await fetch(`/api/set?ip=${encodeURIComponent(ip)}&ign=clear`);
+    drawZonesCanvas();
+    toast('ล้างโซนยกเว้นทั้งหมดแล้ว');
+  };
+  q('.btn-clr-roi').onclick = async () => {
+    d.roiBox = [0, 0, 0, 0];
+    setDrawMode(null);
+    await fetch(`/api/set?ip=${encodeURIComponent(ip)}&roi_box=clear`);
+    drawZonesCanvas();
+    toast('ล้างกรอบตรวจแล้ว (ตรวจเต็มภาพ)');
+  };
+
+  // ESP32-CAM image controls (port 81 via server proxy)
+  async function sendCamCfg(paramStr) {
+    try {
+      const r = await fetch(`/api/cam_set?ip=${encodeURIComponent(ip)}&${paramStr}`);
+      const res = await r.json();
+      if (!r.ok || !res.ok) throw new Error(res.error || 'camera control error');
+      toast('อัปเดตค่ากล้อง ESP32-CAM แล้ว');
+    } catch (e) {
+      toast('สั่งปรับกล้องไม่ได้ (ตรวจสอบว่าแฟลช esp32cam_mjpeg.ino ล่าสุดแล้ว)', 'warn');
+    }
+  }
+  q('.cam-size').onchange = e => sendCamCfg(`size=${encodeURIComponent(e.target.value)}`);
+  const camQual = q('.cam-qual'), camSharp = q('.cam-sharp');
+  let camTimer;
+  camQual.oninput = () => {
+    if (camQual.nextElementSibling) camQual.nextElementSibling.textContent = camQual.value;
+    clearTimeout(camTimer);
+    camTimer = setTimeout(() => sendCamCfg(`quality=${camQual.value}`), 180);
+  };
+  camSharp.oninput = () => {
+    if (camSharp.nextElementSibling) camSharp.nextElementSibling.textContent = camSharp.value;
+    clearTimeout(camTimer);
+    camTimer = setTimeout(() => sendCamCfg(`sharpness=${camSharp.value}`), 180);
+  };
+  q('.cam-led').onchange = e => sendCamCfg(`led=${e.target.checked ? 1 : 0}`);
+  q('.cam-vflip').onchange = e => sendCamCfg(`vflip=${e.target.checked ? 1 : 0}`);
+  q('.cam-hmirror').onchange = e => sendCamCfg(`hmirror=${e.target.checked ? 1 : 0}`);
+  q('.btn-rst-cnt').onclick = async () => {
+    await fetch(`/api/rearm?ip=${encodeURIComponent(ip)}&reset_counts=1`);
+    cntOk.textContent = '0'; cntNg.textContent = '0'; cntYld.textContent = '-';
+    toast('รีเซ็ตตัวนับ OK/NG แล้ว');
+  };
+  lbAck.onclick = () => {
+    d.alarmAcked = true;
+    fetch(`/api/rearm?ip=${encodeURIComponent(ip)}`).catch(() => {});
+    toast('รับทราบแจ้งเตือนแล้ว (เงียบเสียงสำหรับรอบนี้)');
+  };
+
+  const applyLights = (s = null) => {
+    const ls = d.online ? d.lineState : 0;
+    const alert = d.online && (ls === 4 || (ls === undefined && d.objects > 0));
     item.classList.toggle('online', d.online && !alert);
     item.classList.toggle('alerting', alert);
     diObj.textContent = d.objects;
@@ -380,23 +691,47 @@ function addDevice(rawIp, rawName = '') {
       detPill.textContent = '—';
       detPill.className = 'det-pill good';
       card.classList.remove('detecting');
-    } else if (alert) {
-      stPill.className = 'st-pill red';
-      stEl.textContent = 'พบสิ่งแปลกปลอม';
-      diDot.title = 'พบสิ่งแปลกปลอม';
-      detPill.textContent = `⚠ พบ ${d.objects} จุด`;
-      detPill.className = 'det-pill bad';
-      card.classList.add('detecting');
+      banner.className = 'line-banner s-idle';
+      lbTxt.textContent = '⏳ รอกล้องเชื่อมต่อ';
+      lbSub.textContent = `กำลังเชื่อมต่อ ${ip}...`;
     } else {
-      stPill.className = 'st-pill green';
-      stEl.textContent = 'ส่งภาพปกติ';
-      diDot.title = 'ส่งภาพเข้ามาปกติ';
-      detPill.textContent = '✓ ปกติ';
-      detPill.className = 'det-pill good';
-      card.classList.remove('detecting');
+      const meta = LINE_META[ls] || LINE_META[0];
+      banner.className = 'line-banner ' + meta.cls;
+      lbTxt.textContent = ls === 4 ? `🚨 NG! พบสิ่งแปลกปลอม ${d.objects} จุด` : meta.text;
+      if (s) {
+        lbSub.textContent = `พื้นที่ตู้ ${s.roi_pct}% · การเคลื่อนที่ ${s.motion ?? 0} · ยืนยัน ${ls === 4 ? s.ng_streak : s.ok_streak}/${s.params?.confirm_frames ?? 3} เฟรม`;
+      }
+      if (alert) {
+        stPill.className = 'st-pill red';
+        stEl.textContent = 'NG พบวัตถุ';
+        diDot.title = 'พบสิ่งแปลกปลอม';
+        detPill.textContent = `⚠ NG ${d.objects} จุด`;
+        detPill.className = 'det-pill bad';
+        card.classList.add('detecting');
+      } else {
+        stPill.className = 'st-pill green';
+        stEl.textContent = ls === 3 ? 'OK ปกติ' : 'ออนไลน์';
+        diDot.title = 'ส่งภาพเข้ามาปกติ';
+        detPill.textContent = ls === 3 ? '✓ OK' : (ls === 1 ? 'กำลังเคลื่อน' : 'สแตนด์บาย');
+        detPill.className = 'det-pill good';
+        card.classList.remove('detecting');
+      }
     }
   };
   applyLights();
+
+  const applyParamsToInputs = p => {
+    if (!p || d.draggingSlider) return;
+    card.querySelectorAll('[data-k]').forEach(i => {
+      const k = i.dataset.k;
+      if (p[k] === undefined) return;
+      if (i.type === 'checkbox') i.checked = !!p[k];
+      else { i.value = p[k]; if (i.nextElementSibling) i.nextElementSibling.textContent = p[k]; }
+    });
+    if (Array.isArray(p.roi_box)) d.roiBox = p.roi_box;
+    if (Array.isArray(p.ign)) d.ignBoxes = p.ign;
+    drawZonesCanvas();
+  };
 
   const BLANK_IMG = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
   const src = () => `/stream?ip=${encodeURIComponent(ip)}&view=${vw.value}&t=${Date.now()}`;
@@ -422,6 +757,7 @@ function addDevice(rawIp, rawName = '') {
         d.online = true;
         ov.style.display = 'none';
         applyLights();
+        drawZonesCanvas();
         updateHeaderStats();
         clearInterval(ovTimer);
         ovTimer = null;
@@ -448,6 +784,7 @@ function addDevice(rawIp, rawName = '') {
     ov.style.display = 'none';
     if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
     applyLights();
+    drawZonesCanvas();
     updateHeaderStats();
   };
   img.onerror = () => {
@@ -459,17 +796,16 @@ function addDevice(rawIp, rawName = '') {
     setTimeout(() => { if (!d.closed && d.active) startStream(); }, 2000);
   };
 
-  // Sync device name first, then load settings
-  syncDeviceNameToServer(ip, name)
-    .then(r => r.json())
-    .then(p => {
-      card.querySelectorAll('[data-k]').forEach(i => {
-        const k = i.dataset.k;
-        if (i.type === 'checkbox') i.checked = !!p[k];
-        else { i.value = p[k]; if (i.nextElementSibling) i.nextElementSibling.textContent = p[k]; }
-      });
-    })
-    .catch(() => {});
+  // ถ้าเพิ่มใหม่จากฟอร์ม ให้ซิงค์ชื่อกับเซิร์ฟเวอร์ (ถ้าโหลดจากเซิร์ฟเวอร์แล้ว ใช้ค่าที่ได้มาได้เลย)
+  if (serverCfg) {
+    applyParamsToInputs({ ...serverCfg, ...(serverCfg.params || {}) });
+    d.settingsLoaded = true;
+  } else {
+    syncDeviceNameToServer(ip, name)
+      .then(r => r.json())
+      .then(p => { applyParamsToInputs(p); d.settingsLoaded = true; })
+      .catch(() => {});
+  }
 
   vw.onchange = () => {
     vchip.textContent = VIEW_LABEL[vw.value] || vw.value;
@@ -492,12 +828,16 @@ function addDevice(rawIp, rawName = '') {
   // Parameter sliders
   let setTimer;
   card.querySelectorAll('[data-k]').forEach(i => {
+    i.onpointerdown = () => { d.draggingSlider = true; };
+    i.onpointerup = () => { d.draggingSlider = false; };
     i.oninput = () => {
       const k = i.dataset.k;
       const v = i.type === 'checkbox' ? (i.checked ? 1 : 0) : i.value;
       if (i.type !== 'checkbox' && i.nextElementSibling) i.nextElementSibling.textContent = v;
       clearTimeout(setTimer);
-      setTimer = setTimeout(() => fetch(`/api/set?ip=${encodeURIComponent(ip)}&${k}=${v}`), 120);
+      setTimer = setTimeout(() => {
+        fetch(`/api/set?ip=${encodeURIComponent(ip)}&${k}=${v}`).finally(() => { d.draggingSlider = false; });
+      }, 120);
     };
   });
 
@@ -528,16 +868,30 @@ function addDevice(rawIp, rawName = '') {
   d.timers.push(setInterval(async () => {
     try {
       const s = await (await fetch(`/api/status?ip=${encodeURIComponent(ip)}`)).json();
+      const prevLs = d.lineState;
       d.online = !!s.online;
       d.objects = d.online ? (s.objects || 0) : 0;
+      d.lineState = typeof s.line_state === 'number' ? s.line_state : 0;
       d.latched = !!s.latched;
+      if (d.lineState !== 4) d.alarmAcked = false;
+      if (d.lineState === 4 && prevLs !== 4 && d.online) playNgAlarm();
       if (d.active && (d.latched || d.objects > 0)) d.viewedLatched = true;
-      applyLights();
+      if (!d.settingsLoaded && s.params) {
+        applyParamsToInputs({ ...s.params, auto_save: s.auto_save, cooldown: s.cooldown, keep_alive: s.keep_alive, save_raw: s.save_raw });
+        d.settingsLoaded = true;
+      }
+      if (typeof s.ok_count === 'number' && typeof s.ng_count === 'number') {
+        cntOk.textContent = s.ok_count;
+        cntNg.textContent = s.ng_count;
+        const tot = s.ok_count + s.ng_count;
+        cntYld.textContent = tot > 0 ? `${((s.ok_count / tot) * 100).toFixed(1)}%` : '-';
+      }
+      applyLights(s);
       syncOverlay();
-      sub.textContent = `${d.online ? 'ส่งภาพปกติ' : 'ไม่ส่งภาพ'} · ${s.fps} fps · ROI ${s.roi_pct}% · thr ${s.thr ?? '-'}`;
+      sub.textContent = `${d.online ? 'ออนไลน์' : 'ไม่ส่งภาพ'} · ${s.fps} fps · พื้นที่ ${s.roi_pct}% · thr ${s.thr ?? '-'}`;
       if (typeof s.capture_count === 'number') {
         if (d.lastCapCount !== null && s.capture_count > d.lastCapCount) {
-          toast(`⚠ ${d.name}: ตรวจพบ ${d.objects} จุด (บันทึกภาพแล้ว)`, 'warn');
+          toast(`⚠ ${d.name}: พบสิ่งแปลกปลอม ${d.objects} จุด (บันทึกภาพแล้ว)`, 'warn');
           loadCaptures(true);
         }
         d.lastCapCount = s.capture_count;
@@ -552,12 +906,12 @@ function addDevice(rawIp, rawName = '') {
       syncOverlay();
       updateHeaderStats();
     }
-  }, 800));
+  }, 600));
 
   q('.cfg').onclick = () => q('.panel').classList.toggle('show');
   q('.full').onclick = () => q('.view').requestFullscreen && q('.view').requestFullscreen();
   q('.del').onclick = () => {
-    askConfirm('ลบกล้องออกจากหน้ามอนิเตอร์', `ต้องการลบ "${d.name}" (${ip}) ออกจากจอมอนิเตอร์หรือไม่? (ภาพประวัติที่บันทึกไว้จะยังคงอยู่)`, () => {
+    askConfirm('ลบกล้องออกจากหน้ามอนิเตอร์', `ต้องการลบ "${d.name}" (${ip}) ออกจากจอมอนิเตอร์หรือไม่? (ภาพประวัติที่บันทึกไว้จะยังคงอยู่)`, async () => {
       d.closed = true;
       if (ovTimer) { clearInterval(ovTimer); ovTimer = null; }
       d.timers.forEach(clearInterval);
@@ -566,6 +920,7 @@ function addDevice(rawIp, rawName = '') {
       item.remove();
       devices.delete(ip);
       persistDevices();
+      fetch(`/api/device_delete?ip=${encodeURIComponent(ip)}`).catch(() => {});
       if (currentIp === ip) {
         currentIp = null;
         const next = devices.keys().next().value;
@@ -804,7 +1159,24 @@ function openModal(idx) {
   modalViewedIp = it.ip;
   const nm = resolveDevName(it.ip, it.name);
   const imgUrl = `/captures/${encodeURIComponent(it.file)}`;
+  const rawUrl = it.raw_file ? `/captures/${encodeURIComponent(it.raw_file)}` : null;
+  let showingRaw = false;
   $('m-img').src = imgUrl;
+  const rawBtn = $('m-raw-toggle');
+  if (rawUrl) {
+    rawBtn.style.display = 'inline-block';
+    rawBtn.textContent = '👁 ดูภาพดิบ (ไม่ตีกรอบ)';
+    rawBtn.onclick = () => {
+      showingRaw = !showingRaw;
+      $('m-img').src = showingRaw ? rawUrl : imgUrl;
+      rawBtn.textContent = showingRaw ? '🟥 ดูภาพตีกรอบ' : '👁 ดูภาพดิบ (ไม่ตีกรอบ)';
+      $('m-dl').href = showingRaw ? rawUrl : imgUrl;
+      $('m-dl').download = showingRaw ? it.raw_file : it.file;
+    };
+  } else {
+    rawBtn.style.display = 'none';
+    rawBtn.onclick = null;
+  }
   $('m-title').textContent = nm;
   $('m-sub').textContent = `IP: ${it.ip} · ภาพที่ ${idx + 1} / ${filteredItems.length}`;
   $('m-kv').innerHTML = `
@@ -841,17 +1213,26 @@ document.addEventListener('keydown', e => {
   if (e.key === 'ArrowRight') openModal(modalIndex + 1);
 });
 
-// Init saved devices (supports legacy string array or {ip, name} array)
-const saved = JSON.parse(localStorage.getItem(KEY) || '[]');
-saved.forEach(item => {
-  if (typeof item === 'string') addDevice(item, item);
-  else if (item && item.ip) addDevice(item.ip, item.name || item.ip);
-});
-const savedSel = localStorage.getItem(SEL_KEY);
-if (savedSel && devices.has(savedSel)) selectDevice(savedSel);
-updateHeaderStats();
-loadCaptures();
-setInterval(() => loadCaptures(true), 6000);
+// Init: โหลดกล้องที่บันทึกไว้บนเซิร์ฟเวอร์ก่อน แล้วรวมกับ localStorage
+(async function initApp() {
+  try {
+    const r = await fetch('/api/devices');
+    const data = await r.json();
+    (data.devices || []).forEach(dev => {
+      if (dev && dev.ip) addDevice(dev.ip, dev.name || dev.ip, dev);
+    });
+  } catch (e) {}
+  const saved = JSON.parse(localStorage.getItem(KEY) || '[]');
+  saved.forEach(item => {
+    if (typeof item === 'string') addDevice(item, item);
+    else if (item && item.ip && !devices.has(cleanIp(item.ip))) addDevice(item.ip, item.name || item.ip);
+  });
+  const savedSel = localStorage.getItem(SEL_KEY);
+  if (savedSel && devices.has(savedSel)) selectDevice(savedSel);
+  updateHeaderStats();
+  loadCaptures();
+  setInterval(() => loadCaptures(true), 6000);
+})();
 </script>
 </body>
 </html>
